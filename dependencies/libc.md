@@ -5,7 +5,7 @@
 | 項目 | 內容 |
 |---|---|
 | 類別 | Rust 直接依賴 |
-| 精確版本與來源 | `libc`（2026-12-14 crates.io 最新版 `0.2.191`；`https://crates.io/crates/libc`）；精確鎖定版本待 P1.1 產生 `Cargo.lock` 後更新 |
+| 精確版本與來源 | `libc@0.2.191`（已鎖定於 `Cargo.lock`；`https://crates.io/crates/libc`） |
 | 用途 | 提供 Unix（macOS／Linux）低階系統呼叫：`pipe`、`dup2`（將管線掛接至 Chrome 子行程 FD 3/4）與 `flock`（Profile 獨佔檔案鎖） |
 | 查證方式與日期 | `2026-12-14`；crates.io 官方資訊查核（實際 `Cargo.lock` 鎖定與建置待 P1.1） |
 

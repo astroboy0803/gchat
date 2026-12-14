@@ -5,7 +5,7 @@
 | 項目 | 內容 |
 |---|---|
 | 類別 | Rust 直接依賴 |
-| 精確版本與來源 | `serde`（2026-12-14 crates.io 最新版 `1.0.230`；`https://crates.io/crates/serde`）、`serde_json`（最新版 `1.0.157`；`https://crates.io/crates/serde_json`）；精確鎖定版本待 P1.1 產生 `Cargo.lock` 後更新 |
+| 精確版本與來源 | `serde@1.0.230`（`https://crates.io/crates/serde`）、`serde_json@1.0.157`（`https://crates.io/crates/serde_json`）；已鎖定於 `Cargo.lock` |
 | 用途 | 序列化／反序列化 CDP JSON-RPC 訊息、本機 `sessions.json` 狀態檔與 CLI `--json` 輸出 |
 | 查證方式與日期 | `2026-12-14`；crates.io 官方資訊查核（實際 `Cargo.lock` 鎖定與建置待 P1.1） |
 

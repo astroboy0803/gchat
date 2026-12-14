@@ -1,0 +1,83 @@
+use super::{DaemonClient, DaemonServer, IdleTracker, PacingGate, SessionCoordinator};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static DM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let seq = DM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("gchat_dm_{tag}_{}_{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn pacing_gate_releases_one_per_interval() {
+    let gate = PacingGate::new(Duration::from_secs(10));
+    let t0 = Instant::now();
+
+    assert_eq!(gate.reserve_wait(t0), Duration::ZERO);
+    assert_eq!(gate.reserve_wait(t0), Duration::from_secs(10));
+    assert_eq!(gate.reserve_wait(t0), Duration::from_secs(20));
+
+    // After enough time passes, next acquire is immediate again.
+    assert_eq!(gate.reserve_wait(t0 + Duration::from_secs(35)), Duration::ZERO);
+
+    let zero_gate = PacingGate::new(Duration::ZERO);
+    zero_gate.acquire();
+}
+
+#[test]
+fn coordinator_serializes_same_session_allows_distinct() {
+    let coord = SessionCoordinator::default();
+    let s1 = coord.acquire_session(Some("s1")).unwrap();
+    let s2 = coord.acquire_session(Some("s2")).unwrap();
+    assert!(coord.acquire_session(None).is_none());
+
+    let g1 = s1.lock().unwrap();
+    assert!(s2.try_lock().is_ok());
+    let s1_again = coord.acquire_session(Some("s1")).unwrap();
+    assert!(s1_again.try_lock().is_err());
+
+    drop(g1);
+    assert!(s1_again.try_lock().is_ok());
+}
+
+#[test]
+fn idle_tracker_triggers_only_when_zero_active_and_elapsed() {
+    let t0 = Instant::now();
+    let mut tracker = IdleTracker::new(Duration::from_secs(120), t0);
+
+    tracker.begin_job(t0);
+    assert_eq!(tracker.active_jobs(), 1);
+    assert!(!tracker.should_shutdown(t0 + Duration::from_secs(200)));
+
+    tracker.end_job(t0 + Duration::from_secs(200));
+    assert_eq!(tracker.active_jobs(), 0);
+    assert!(!tracker.should_shutdown(t0 + Duration::from_secs(319)));
+    assert!(tracker.should_shutdown(t0 + Duration::from_secs(321)));
+}
+
+#[test]
+fn unix_socket_enforces_0600_and_graceful_shutdown() {
+    let root = temp_dir("sock");
+    let sock = root.join("gchat.sock");
+    let server = DaemonServer::start(&sock).unwrap();
+    assert_eq!(server.socket_path(), sock.as_path());
+    assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let client = DaemonClient::new(&sock);
+    let pong = client.ping().unwrap();
+    assert!(pong.ok);
+    assert_eq!(pong.message, "pong");
+
+    let shut = client.shutdown().unwrap();
+    assert!(shut.ok);
+    server.join();
+    assert!(!sock.exists());
+    let _ = fs::remove_dir_all(&root);
+}

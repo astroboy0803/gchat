@@ -1,0 +1,432 @@
+use crate::cdp::{CdpClient, CdpError, CdpTransport};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fmt;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+const DEFAULT_GEMINI_URL: &str = "https://gemini.google.com/app";
+const CDP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub name: String,
+    pub selected: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskRequest {
+    pub conversation_url: Option<String>,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskResponse {
+    pub text: String,
+    pub conversation_url: String,
+    pub active_model: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum GeminiError {
+    AuthRequired(String),
+    RateLimited(String),
+    ModelUnavailable(String),
+    ModelAmbiguous(String),
+    ModelSwitchFailed(String),
+    ModelDriftDetected {
+        requested: String,
+        observed: String,
+        conversation_url: String,
+    },
+    Timeout {
+        conversation_url: String,
+        partial_len: usize,
+    },
+    UncertainResult {
+        reason: String,
+        conversation_url: String,
+    },
+    Cdp(CdpError),
+    Protocol(String),
+}
+
+impl fmt::Display for GeminiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GeminiError::AuthRequired(m) => write!(f, "AUTH_REQUIRED: {m}"),
+            GeminiError::RateLimited(m) => write!(f, "RATE_LIMITED: {m}"),
+            GeminiError::ModelUnavailable(m) => write!(f, "MODEL_UNAVAILABLE: {m}"),
+            GeminiError::ModelAmbiguous(m) => write!(f, "MODEL_AMBIGUOUS: {m}"),
+            GeminiError::ModelSwitchFailed(m) => write!(f, "MODEL_SWITCH_FAILED: {m}"),
+            GeminiError::ModelDriftDetected {
+                requested,
+                observed,
+                conversation_url,
+            } => write!(
+                f,
+                "MODEL_DRIFT: requested={requested} observed={observed} submitted=true url={conversation_url}"
+            ),
+            GeminiError::Timeout {
+                conversation_url,
+                partial_len,
+            } => write!(
+                f,
+                "TIMEOUT: submitted=true partial_len={partial_len} url={conversation_url}"
+            ),
+            GeminiError::UncertainResult {
+                reason,
+                conversation_url,
+            } => write!(
+                f,
+                "UNCERTAIN_RESULT: submitted=true reason={reason} url={conversation_url}"
+            ),
+            GeminiError::Cdp(e) => write!(f, "CDP_ERROR: {e}"),
+            GeminiError::Protocol(m) => write!(f, "PROTOCOL_ERROR: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for GeminiError {}
+
+impl From<CdpError> for GeminiError {
+    fn from(value: CdpError) -> Self {
+        GeminiError::Cdp(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PollConfig {
+    pub max_polls: usize,
+    pub poll_interval: Duration,
+    pub required_stable_polls: usize,
+}
+
+impl Default for PollConfig {
+    fn default() -> Self {
+        Self {
+            max_polls: 120,
+            poll_interval: Duration::from_millis(750),
+            required_stable_polls: 2,
+        }
+    }
+}
+
+pub struct GeminiPage<T: CdpTransport> {
+    cdp: CdpClient<T>,
+    session_id: Option<String>,
+    poll: PollConfig,
+}
+
+impl<T: CdpTransport> GeminiPage<T> {
+    pub fn new(cdp: CdpClient<T>) -> Self {
+        Self {
+            cdp,
+            session_id: None,
+            poll: PollConfig::default(),
+        }
+    }
+
+    pub fn with_poll_config(mut self, poll: PollConfig) -> Self {
+        self.poll = poll;
+        self
+    }
+
+    pub fn with_target_session(mut self, session_id: String) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    fn eval_json(&mut self, expr: &str) -> Result<Value, GeminiError> {
+        let sid = self.session_id.as_deref();
+        let res = self.cdp.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }),
+            sid,
+            CDP_TIMEOUT,
+        )?;
+        res.pointer("/result/value")
+            .cloned()
+            .ok_or_else(|| GeminiError::Protocol("missing Runtime.evaluate result.value".into()))
+    }
+
+    fn navigate_and_check_health(&mut self, url: &str) -> Result<(), GeminiError> {
+        let sid = self.session_id.as_deref();
+        self.cdp.call("Page.enable", json!({}), sid, CDP_TIMEOUT)?;
+        self.cdp
+            .call("Network.enable", json!({}), sid, CDP_TIMEOUT)?;
+        self.cdp
+            .call("Page.navigate", json!({ "url": url }), sid, CDP_TIMEOUT)?;
+        self.check_page_health()
+    }
+
+    fn check_page_health(&mut self) -> Result<(), GeminiError> {
+        let status = self.eval_json(HEALTH_CHECK_JS)?;
+        let kind = status
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ok");
+        let detail = status
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        match kind {
+            "ok" => Ok(()),
+            "auth_required" => Err(GeminiError::AuthRequired(detail)),
+            "rate_limited" => Err(GeminiError::RateLimited(detail)),
+            other => Err(GeminiError::Protocol(format!(
+                "unexpected health status: {other}"
+            ))),
+        }
+    }
+
+    pub fn list_models(&mut self) -> Result<Vec<ModelInfo>, GeminiError> {
+        self.navigate_and_check_health(DEFAULT_GEMINI_URL)?;
+        self.read_models_from_page()
+    }
+
+    fn read_models_from_page(&mut self) -> Result<Vec<ModelInfo>, GeminiError> {
+        let val = self.eval_json(LIST_MODELS_JS)?;
+        serde_json::from_value(val)
+            .map_err(|e| GeminiError::Protocol(format!("invalid models payload: {e}")))
+    }
+
+    fn resolve_target_model<'a>(
+        models: &'a [ModelInfo],
+        target: &str,
+    ) -> Result<&'a ModelInfo, GeminiError> {
+        let norm = target.trim().to_ascii_lowercase();
+        let exact: Vec<_> = models
+            .iter()
+            .filter(|m| m.name.trim().to_ascii_lowercase() == norm)
+            .collect();
+        if exact.len() == 1 {
+            let m = exact[0];
+            if !m.available {
+                return Err(GeminiError::ModelUnavailable(format!(
+                    "model '{}' is currently unavailable",
+                    m.name
+                )));
+            }
+            return Ok(m);
+        }
+        let matches: Vec<_> = models
+            .iter()
+            .filter(|m| m.name.trim().to_ascii_lowercase().starts_with(&norm))
+            .collect();
+        match matches.len() {
+            0 => Err(GeminiError::ModelUnavailable(format!(
+                "model '{}' not found",
+                target
+            ))),
+            1 => {
+                let m = matches[0];
+                if !m.available {
+                    return Err(GeminiError::ModelUnavailable(format!(
+                        "model '{}' is currently unavailable",
+                        m.name
+                    )));
+                }
+                Ok(m)
+            }
+            _ => Err(GeminiError::ModelAmbiguous(format!(
+                "model '{}' matched multiple entries",
+                target
+            ))),
+        }
+    }
+
+    fn ensure_model(&mut self, target: &str) -> Result<String, GeminiError> {
+        let models = self.read_models_from_page()?;
+        let resolved = Self::resolve_target_model(&models, target)?.clone();
+        if !resolved.selected {
+            let expr = format!(
+                "window.__gchatSelectModel({})",
+                serde_json::to_string(&resolved.name).unwrap()
+            );
+            let clicked = self.eval_json(&expr)?;
+            if clicked.as_bool() != Some(true) {
+                return Err(GeminiError::ModelSwitchFailed(format!(
+                    "failed to click model '{}'",
+                    resolved.name
+                )));
+            }
+        }
+        let verified = self.read_active_model()?;
+        if !verified.eq_ignore_ascii_case(&resolved.name) {
+            return Err(GeminiError::ModelSwitchFailed(format!(
+                "expected '{}', observed '{}'",
+                resolved.name, verified
+            )));
+        }
+        Ok(verified)
+    }
+
+    fn read_active_model(&mut self) -> Result<String, GeminiError> {
+        let val = self.eval_json(ACTIVE_MODEL_JS)?;
+        val.as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| GeminiError::Protocol("active model must be a string".into()))
+    }
+
+    pub fn ask(&mut self, req: AskRequest) -> Result<AskResponse, GeminiError> {
+        let target_url = req
+            .conversation_url
+            .as_deref()
+            .unwrap_or(DEFAULT_GEMINI_URL);
+        self.navigate_and_check_health(target_url)?;
+
+        let mut expected_model = if let Some(ref target) = req.model {
+            Some(self.ensure_model(target)?)
+        } else {
+            None
+        };
+
+        if !req.files.is_empty() {
+            let sid = self.session_id.as_deref();
+            let paths: Vec<String> = req
+                .files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            self.cdp.call(
+                "DOM.setFileInputFiles",
+                json!({ "files": paths }),
+                sid,
+                CDP_TIMEOUT,
+            )?;
+            if let Some(ref target) = expected_model {
+                let recheck = self.read_active_model()?;
+                if !recheck.eq_ignore_ascii_case(target) {
+                    return Err(GeminiError::ModelSwitchFailed(format!(
+                        "model changed after attachment upload: expected '{target}', got '{recheck}'"
+                    )));
+                }
+            }
+        }
+
+        let active_before = match expected_model {
+            Some(ref m) => m.clone(),
+            None => self.read_active_model()?,
+        };
+
+        // Drain stale events and record baseline before submission.
+        let _ = self.cdp.drain_events();
+        let baseline = self.eval_json(BASELINE_JS)?;
+        let prev_count = baseline
+            .get("count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let submit_expr = format!(
+            "window.__gchatSubmit({})",
+            serde_json::to_string(&req.prompt).unwrap()
+        );
+        let submitted = self.eval_json(&submit_expr)?;
+        if submitted.as_bool() != Some(true) {
+            return Err(GeminiError::Protocol("failed to submit prompt".into()));
+        }
+
+        let mut last_text = String::new();
+        let mut stable_polls = 0usize;
+        let mut net_finished = false;
+        let mut net_failed = false;
+        let mut latest_url = target_url.to_string();
+
+        for _ in 0..self.poll.max_polls {
+            if !self.poll.poll_interval.is_zero() {
+                thread::sleep(self.poll.poll_interval);
+            }
+            self.check_page_health()?;
+
+            for ev in self.cdp.drain_events() {
+                if ev.method == "Network.loadingFinished" {
+                    net_finished = true;
+                } else if ev.method == "Network.loadingFailed" {
+                    net_failed = true;
+                }
+            }
+
+            let snap = self.eval_json(POLL_REPLY_JS)?;
+            let count = snap.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let generating = snap
+                .get("generating")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let text = snap
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(u) = snap.get("url").and_then(|v| v.as_str()) {
+                if u.starts_with("https://gemini.google.com/") {
+                    latest_url = u.to_string();
+                }
+            }
+
+            if count > prev_count && !text.trim().is_empty() && !generating {
+                if text == last_text {
+                    stable_polls += 1;
+                } else {
+                    last_text = text;
+                    stable_polls = 1;
+                }
+                if stable_polls >= self.poll.required_stable_polls && net_finished {
+                    if net_failed {
+                        return Err(GeminiError::UncertainResult {
+                            reason: "network loadingFailed observed alongside DOM completion".into(),
+                            conversation_url: latest_url,
+                        });
+                    }
+                    let post_model = self.read_active_model()?;
+                    if let Some(ref target) = expected_model.take() {
+                        if !post_model.eq_ignore_ascii_case(target) {
+                            return Err(GeminiError::ModelDriftDetected {
+                                requested: target.clone(),
+                                observed: post_model,
+                                conversation_url: latest_url,
+                            });
+                        }
+                    }
+                    let mut warnings = Vec::new();
+                    let has_thoughts = snap
+                        .get("has_thoughts")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if active_before.to_ascii_lowercase().contains("thinking") && !has_thoughts {
+                        warnings.push("possible_downgrade: no thinking summary observed".into());
+                    }
+                    return Ok(AskResponse {
+                        text: last_text,
+                        conversation_url: latest_url,
+                        active_model: post_model,
+                        warnings,
+                    });
+                }
+            } else {
+                last_text = text;
+                stable_polls = 0;
+            }
+        }
+
+        Err(GeminiError::Timeout {
+            conversation_url: latest_url,
+            partial_len: last_text.len(),
+        })
+    }
+}
+
+const HEALTH_CHECK_JS: &str = "window.__gchatHealthCheck()";
+const LIST_MODELS_JS: &str = "window.__gchatListModels()";
+const ACTIVE_MODEL_JS: &str = "window.__gchatActiveModel()";
+const BASELINE_JS: &str = "window.__gchatBaseline()";
+const POLL_REPLY_JS: &str = "window.__gchatPollReply()";
+
+#[cfg(test)]
+mod test;
