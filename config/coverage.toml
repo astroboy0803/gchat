@@ -1,6 +1,20 @@
 threshold = 90
 measurement_command = 'cargo run --locked --offline --bin coverage-run -- --repo . --work-dir "$GCHAT_COVERAGE_WORK" --report "$GCHAT_COVERAGE_REPORT" --llvm-cov "$LLVM_COV" --llvm-profdata "$LLVM_PROFDATA"'
-test_class = "預設 cargo test --locked；ignored 不計通過"
-tool = "本 repo coverage-run / coverage-gate；與 rustc 配對的 LLVM"
+test_class = "預設 cargo test --locked --offline；ignored 不計通過"
+tool = "本 repo coverage-run / coverage-gate；Rust 1.100.1；Homebrew LLVM 23"
 
-# exclusions 將於建立正式程式與獨立 test.rs 後逐檔補齊並記錄 SHA-256。
+[[exclusions]]
+path = "src/lib.rs"
+reason = "無可執行正式程式的 crate root 模組宣告檔"
+whole_file = true
+
+[[exclusions]]
+path = "src/tools/mod.rs"
+reason = "無可執行正式程式的模組宣告檔"
+whole_file = true
+
+[[exclusions]]
+path = "src/chrome/mod.rs"
+reason = "remap_child_fds（L325-L341）僅於 fork 後 pre_exec 內執行，隨即 execve 替換子行程映像，LLVM 技術上無法於子行程輸出 profraw"
+whole_file = false
+excluded_lines = 16

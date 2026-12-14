@@ -212,13 +212,7 @@ impl ChromeProcess {
             .stderr(Stdio::null());
 
         unsafe {
-            cmd.pre_exec(move || {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                remap_pipe_fds(in_read, out_write)?;
-                Ok(())
-            });
+            cmd.pre_exec(move || remap_child_fds(in_read, out_write));
         }
 
         let child = match cmd.spawn() {
@@ -299,39 +293,50 @@ fn create_pipe() -> io::Result<(RawFd, RawFd)> {
     Ok((fds[0], fds[1]))
 }
 
-unsafe fn remap_pipe_fds(mut in_read: RawFd, mut out_write: RawFd) -> io::Result<()> {
-    // Move away from target FDs 3 and 4 if there is any collision.
-    if in_read == 3 || in_read == 4 {
-        let moved = libc::fcntl(in_read, libc::F_DUPFD, 5);
-        if moved < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        libc::close(in_read);
-        in_read = moved;
-    }
-    if out_write == 3 || out_write == 4 {
-        let moved = libc::fcntl(out_write, libc::F_DUPFD, 5);
-        if moved < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        libc::close(out_write);
-        out_write = moved;
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdMoveStep {
+    DupAboveFive(RawFd),
+    Dup2(RawFd, RawFd),
+    ClearCloexec(RawFd),
+    Close(RawFd),
+}
 
-    if libc::dup2(in_read, 3) < 0 {
-        return Err(io::Error::last_os_error());
+pub fn plan_fd_remap(in_read: RawFd, out_write: RawFd) -> Vec<FdMoveStep> {
+    let mut steps = Vec::new();
+    let mut r = in_read;
+    let mut w = out_write;
+    if r == 3 || r == 4 {
+        steps.push(FdMoveStep::DupAboveFive(r));
+        r = 5;
     }
-    if libc::dup2(out_write, 4) < 0 {
-        return Err(io::Error::last_os_error());
+    if w == 3 || w == 4 {
+        steps.push(FdMoveStep::DupAboveFive(w));
+        w = 6;
     }
+    steps.push(FdMoveStep::Dup2(r, 3));
+    steps.push(FdMoveStep::Dup2(w, 4));
+    steps.push(FdMoveStep::ClearCloexec(3));
+    steps.push(FdMoveStep::ClearCloexec(4));
+    steps.push(FdMoveStep::Close(r));
+    steps.push(FdMoveStep::Close(w));
+    steps
+}
+
+unsafe fn remap_child_fds(mut r: RawFd, mut w: RawFd) -> io::Result<()> {
+    if libc::setpgid(0, 0) != 0 { return Err(io::Error::last_os_error()); }
+    for fd in [&mut r, &mut w] {
+        if *fd == 3 || *fd == 4 {
+            let m = libc::fcntl(*fd, libc::F_DUPFD, 5);
+            if m < 0 { return Err(io::Error::last_os_error()); }
+            libc::close(*fd);
+            *fd = m;
+        }
+    }
+    if libc::dup2(r, 3) < 0 || libc::dup2(w, 4) < 0 { return Err(io::Error::last_os_error()); }
     libc::fcntl(3, libc::F_SETFD, 0);
     libc::fcntl(4, libc::F_SETFD, 0);
-    if in_read != 3 && in_read != 4 {
-        libc::close(in_read);
-    }
-    if out_write != 3 && out_write != 4 {
-        libc::close(out_write);
-    }
+    libc::close(r);
+    libc::close(w);
     Ok(())
 }
 

@@ -9,6 +9,81 @@ use std::time::Duration;
 const DEFAULT_GEMINI_URL: &str = "https://gemini.google.com/app";
 const CDP_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub const GEMINI_BOOTSTRAP_JS: &str = r#"(() => {
+  if (window.__gchatInstalled) return true;
+  window.__gchatInstalled = true;
+  const textOf = (el) => (el && (el.innerText || el.textContent) || '').trim();
+  window.__gchatHealthCheck = () => {
+    const href = String(window.location && window.location.href || '');
+    const body = textOf(document.body).toLowerCase();
+    if (href.includes('accounts.google.com') || document.querySelector('a[href*="accounts.google.com/ServiceLogin"]')) {
+      return { status: 'auth_required', detail: 'Google login required' };
+    }
+    if (body.includes('unusual traffic') || document.querySelector('iframe[src*="recaptcha"]')) {
+      return { status: 'auth_required', detail: 'CAPTCHA verification required' };
+    }
+    if (body.includes('reached your limit') || body.includes('too many requests')) {
+      return { status: 'rate_limited', detail: 'Gemini rate limit reached' };
+    }
+    return { status: 'ok', detail: '' };
+  };
+  window.__gchatActiveModel = () => {
+    const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"], button[aria-label*="model" i], [data-test-id="model-selector"]');
+    return textOf(btn) || 'default';
+  };
+  window.__gchatListModels = () => {
+    const active = window.__gchatActiveModel();
+    const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
+    return items.map((el) => {
+      const name = textOf(el).split('\n')[0].trim();
+      const disabled = el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true';
+      const selected = el.getAttribute('aria-selected') === 'true' || name.toLowerCase() === active.toLowerCase();
+      return { name, selected, available: !disabled };
+    }).filter((m) => m.name.length > 0);
+  };
+  window.__gchatSelectModel = (target) => {
+    const norm = String(target || '').trim().toLowerCase();
+    const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
+    const hit = items.find((el) => textOf(el).split('\n')[0].trim().toLowerCase() === norm);
+    if (!hit) return false;
+    hit.click();
+    return true;
+  };
+  window.__gchatBaseline = () => {
+    const nodes = document.querySelectorAll('model-response, [data-response-id], .response-container');
+    return { count: nodes.length };
+  };
+  window.__gchatSubmit = (prompt) => {
+    const box = document.querySelector('[role="textbox"], rich-textarea textarea, textarea');
+    if (!box) return false;
+    box.focus();
+    if ('value' in box) {
+      box.value = prompt;
+    } else {
+      box.textContent = prompt;
+    }
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    const send = document.querySelector('button[aria-label*="Send" i], button[data-test-id="send-button"]');
+    if (send) { send.click(); return true; }
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    return true;
+  };
+  window.__gchatPollReply = () => {
+    const nodes = Array.from(document.querySelectorAll('model-response, [data-response-id], .response-container'));
+    const last = nodes[nodes.length - 1];
+    const stop = document.querySelector('button[aria-label*="Stop" i], button.stop-button');
+    const thoughts = last ? Boolean(last.querySelector('[data-test-id*="thought" i], .thought-container')) : false;
+    return {
+      count: nodes.length,
+      generating: Boolean(stop),
+      text: textOf(last),
+      has_thoughts: thoughts,
+      url: String(window.location && window.location.href || '')
+    };
+  };
+  return true;
+})()"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub name: String,
@@ -160,8 +235,15 @@ impl<T: CdpTransport> GeminiPage<T> {
         self.cdp.call("Page.enable", json!({}), sid, CDP_TIMEOUT)?;
         self.cdp
             .call("Network.enable", json!({}), sid, CDP_TIMEOUT)?;
+        self.cdp.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": GEMINI_BOOTSTRAP_JS }),
+            sid,
+            CDP_TIMEOUT,
+        )?;
         self.cdp
             .call("Page.navigate", json!({ "url": url }), sid, CDP_TIMEOUT)?;
+        let _ = self.eval_json(GEMINI_BOOTSTRAP_JS)?;
         self.check_page_health()
     }
 
@@ -316,7 +398,6 @@ impl<T: CdpTransport> GeminiPage<T> {
             None => self.read_active_model()?,
         };
 
-        // Drain stale events and record baseline before submission.
         let _ = self.cdp.drain_events();
         let baseline = self.eval_json(BASELINE_JS)?;
         let prev_count = baseline

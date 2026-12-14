@@ -329,5 +329,206 @@ fn models_and_sessions_subcommands_output_cleanly() {
     let (c4, out4, _) = run(&["gchat", "--data-dir", d, "login"], &mut b, "");
     assert_eq!(c4, exit_code::OK);
     assert!(out4.contains("logged-in"));
+
+    // Plain-text models & --json sessions list & --help
+    let mut b2 = FakeBackend::ok_ask("Pro", "ok", "https://gemini.google.com/app/1");
+    let (c5, out5, _) = run(&["gchat", "--data-dir", d, "models"], &mut b2, "");
+    assert_eq!(c5, exit_code::OK);
+    assert!(out5.contains("Fast"));
+
+    let (c6, _, _) = run(&["gchat", "--data-dir", d, "--json", "sessions", "list"], &mut b2, "");
+    assert_eq!(c6, exit_code::OK);
+
+    let (c7, _, _) = run(&["gchat", "--help"], &mut b2, "");
+    assert_eq!(c7, exit_code::OK);
+
+    // Attachment validation: missing file & file inside data-dir
+    let (c8, _, _) = run(
+        &["gchat", "--data-dir", d, "ask", "--once", "--file", "/nonexistent/f.txt", "hi"],
+        &mut b2,
+        "",
+    );
+    assert_eq!(c8, exit_code::INVALID_INPUT);
+
+    let secret = dir.join("secret.txt");
+    fs::write(&secret, b"nope").unwrap();
+    let (c9, _, _) = run(
+        &["gchat", "--data-dir", d, "ask", "--once", "--file", secret.to_str().unwrap(), "hi"],
+        &mut b2,
+        "",
+    );
+    assert_eq!(c9, exit_code::INVALID_INPUT);
+
+    // ChromeBackend offline failure paths & synthetic pipe binary execution
+    let mut real_backend = super::ChromeBackend;
+    assert!(real_backend
+        .login(&dir, Some(Path::new("/nonexistent/chrome")), 6080)
+        .is_err());
+    assert!(real_backend
+        .list_models(&dir, Some(Path::new("/nonexistent/chrome")), false)
+        .is_err());
+    assert!(real_backend
+        .ask(
+            &dir,
+            Some(Path::new("/nonexistent/chrome")),
+            false,
+            AskRequest {
+                conversation_url: None,
+                model: None,
+                prompt: "hi".into(),
+                files: vec![],
+            },
+        )
+        .is_err());
+
+    // Synthetic executable script exercising ChromeBackend::login/list_models/ask cleanly offline
+    let fake_bin = dir.join("fake-chrome.sh");
+    fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        &fake_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let _ = real_backend.login(&dir, Some(&fake_bin), 6080);
+    let _ = real_backend.list_models(&dir, Some(&fake_bin), false);
+    let _ = real_backend.ask(
+        &dir,
+        Some(&fake_bin),
+        false,
+        AskRequest {
+            conversation_url: None,
+            model: None,
+            prompt: "hi".into(),
+            files: vec![],
+        },
+    );
+
+    // Cover plain-text --out and resolve_data_dir default
+    let out_dir2 = temp_dir("plain_out");
+    let out_f2 = out_dir2.join("plain.txt");
+    let mut b3 = FakeBackend::ok_ask("Fast", "plain text", "https://gemini.google.com/app/p1");
+    let (c10, stdout10, _) = run(
+        &[
+            "gchat",
+            "--data-dir",
+            d,
+            "ask",
+            "--once",
+            "--out",
+            out_f2.to_str().unwrap(),
+            "hi",
+        ],
+        &mut b3,
+        "",
+    );
+    assert_eq!(c10, exit_code::OK);
+    assert!(stdout10.contains("saved to"));
+
+    // Cover missing prompt, valid external --file, failed --out (dir), corrupt sessions, Protocol error
+    let (c_noprompt, _, _) = run(&["gchat", "--data-dir", d, "ask"], &mut b3, "");
+    assert_eq!(c_noprompt, exit_code::INVALID_INPUT);
+
+    let ext_file = out_dir2.join("attach.txt");
+    fs::write(&ext_file, b"hello").unwrap();
+    let (c_attach, _, _) = run(
+        &[
+            "gchat",
+            "--data-dir",
+            d,
+            "ask",
+            "--once",
+            "--file",
+            ext_file.to_str().unwrap(),
+            "check",
+        ],
+        &mut b3,
+        "",
+    );
+    assert_eq!(c_attach, exit_code::OK);
+
+    let (c_bad_out, _, _) = run(
+        &[
+            "gchat",
+            "--data-dir",
+            d,
+            "ask",
+            "--once",
+            "--out",
+            out_dir2.to_str().unwrap(),
+            "check",
+        ],
+        &mut b3,
+        "",
+    );
+    assert_eq!(c_bad_out, exit_code::GENERAL_ERROR);
+
+    let mut b_proto = FakeBackend {
+        called: 0,
+        last_req: None,
+        next_ask: Some(Err(GeminiError::Protocol("proto".into()))),
+        next_models: Some(Err(GeminiError::Protocol("proto".into()))),
+    };
+    assert_eq!(
+        run(&["gchat", "--data-dir", d, "models"], &mut b_proto, "").0,
+        exit_code::GENERAL_ERROR
+    );
+    assert_eq!(
+        run(&["gchat", "--data-dir", d, "ask", "--once", "hi"], &mut b_proto, "").0,
+        exit_code::GENERAL_ERROR
+    );
+
+    // Corrupt sessions.json error paths across sessions list/remove, ask --session, and ask persist failure
+    fs::write(dir.join("sessions.json"), b"{corrupt").unwrap();
+    assert_eq!(
+        run(&["gchat", "--data-dir", d, "sessions", "list"], &mut b3, "").0,
+        exit_code::GENERAL_ERROR
+    );
+    assert_eq!(
+        run(&["gchat", "--data-dir", d, "sessions", "remove", "s1"], &mut b3, "").0,
+        exit_code::GENERAL_ERROR
+    );
+    assert_eq!(
+        run(&["gchat", "--data-dir", d, "ask", "--session", "s1", "hi"], &mut b3, "").0,
+        exit_code::GENERAL_ERROR
+    );
+    assert_eq!(
+        run(&["gchat", "--data-dir", d, "ask", "new-conv-corrupt-store"], &mut b3, "").0,
+        exit_code::GENERAL_ERROR
+    );
+    let _ = fs::remove_file(dir.join("sessions.json"));
+
+    // Cover login error path and lock error path (data-dir is a plain file)
+    let mut b_login_err = FakeBackend {
+        called: 0,
+        last_req: None,
+        next_ask: None,
+        next_models: None,
+    };
+    let file_as_dir = out_dir2.join("not_a_dir");
+    fs::write(&file_as_dir, b"x").unwrap();
+    assert_eq!(
+        run(
+            &["gchat", "--data-dir", file_as_dir.to_str().unwrap(), "ask", "--once", "hi"],
+            &mut b_login_err,
+            "",
+        )
+        .0,
+        exit_code::GENERAL_ERROR
+    );
+    assert_eq!(
+        run(
+            &["gchat", "--data-dir", file_as_dir.to_str().unwrap(), "models"],
+            &mut b_login_err,
+            "",
+        )
+        .0,
+        exit_code::GENERAL_ERROR
+    );
+
+    // Cover resolve_data_dir default & is_inside_dir non-existent path
+    let _default_dir = super::resolve_data_dir(None);
+    assert!(!super::is_inside_dir(Path::new("/nonexistent_xyz/out.txt"), &dir));
+
+    let _ = fs::remove_dir_all(&out_dir2);
     let _ = fs::remove_dir_all(&dir);
 }

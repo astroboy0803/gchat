@@ -1,4 +1,4 @@
-use super::{AskRequest, GeminiError, GeminiPage, PollConfig};
+use super::{AskRequest, GeminiError, GeminiPage, PollConfig, GEMINI_BOOTSTRAP_JS};
 use crate::cdp::{CdpClient, CdpError, CdpTransport};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -49,11 +49,39 @@ fn empty(id: u64) -> Value {
     json!({ "id": id, "result": {} })
 }
 
+/// 6-step preamble: Page.enable, Network.enable, addScriptToEvaluateOnNewDocument,
+/// Page.navigate, eval bootstrap, health_check.
+fn nav_ok() -> Vec<Value> {
+    vec![
+        empty(1),
+        empty(2),
+        empty(3),
+        empty(4),
+        ok(5, json!(true)),
+        ok(6, json!({"status": "ok"})),
+    ]
+}
+
 fn fast_poll(max_polls: usize) -> PollConfig {
     PollConfig {
         max_polls,
         poll_interval: Duration::ZERO,
         required_stable_polls: 2,
+    }
+}
+
+#[test]
+fn bootstrap_script_defines_all_dom_helpers() {
+    for name in [
+        "__gchatHealthCheck",
+        "__gchatActiveModel",
+        "__gchatListModels",
+        "__gchatSelectModel",
+        "__gchatBaseline",
+        "__gchatSubmit",
+        "__gchatPollReply",
+    ] {
+        assert!(GEMINI_BOOTSTRAP_JS.contains(name), "missing {name}");
     }
 }
 
@@ -67,7 +95,9 @@ fn detects_auth_wall_captcha_and_rate_limit() {
             empty(1),
             empty(2),
             empty(3),
-            ok(4, json!({"status": status, "detail": "blocked"})),
+            empty(4),
+            ok(5, json!(true)),
+            ok(6, json!({"status": status, "detail": "blocked"})),
         ]);
         let mut page = GeminiPage::new(CdpClient::new(t)).with_poll_config(fast_poll(5));
         let err = page.list_models().unwrap_err();
@@ -78,25 +108,31 @@ fn detects_auth_wall_captcha_and_rate_limit() {
         }
         assert!(err.to_string().contains("blocked"));
     }
+
+    let t_weird = ScriptedTransport::new(vec![
+        empty(1),
+        empty(2),
+        empty(3),
+        empty(4),
+        ok(5, json!(true)),
+        ok(6, json!({"status": "mystery"})),
+    ]);
+    let mut p_weird = GeminiPage::new(CdpClient::new(t_weird));
+    assert!(matches!(p_weird.list_models(), Err(GeminiError::Protocol(_))));
 }
 
 #[test]
 fn lists_live_models() {
-    let t = ScriptedTransport::new(vec![
-        empty(1),
-        empty(2),
-        empty(3),
-        ok(4, json!({"status": "ok"})),
-        ok(
-            5,
-            json!([
-                {"name": "Fast", "selected": true, "available": true},
-                {"name": "Pro", "selected": false, "available": true},
-                {"name": "Ultra", "selected": false, "available": false}
-            ]),
-        ),
-    ]);
-    let mut page = GeminiPage::new(CdpClient::new(t));
+    let mut seq = nav_ok();
+    seq.push(ok(
+        7,
+        json!([
+            {"name": "Fast", "selected": true, "available": true},
+            {"name": "Pro", "selected": false, "available": true},
+            {"name": "Ultra", "selected": false, "available": false}
+        ]),
+    ));
+    let mut page = GeminiPage::new(CdpClient::new(ScriptedTransport::new(seq)));
     let models = page.list_models().unwrap();
     assert_eq!(models.len(), 3);
     assert_eq!(models[1].name, "Pro");
@@ -112,125 +148,71 @@ fn strict_model_switch_never_silently_downgrades() {
         {"name": "Locked", "selected": false, "available": false}
     ]);
 
-    // Case 1: Model not found
-    let t1 = ScriptedTransport::new(vec![
-        empty(1),
-        empty(2),
-        empty(3),
-        ok(4, json!({"status": "ok"})),
-        ok(5, model_list.clone()),
-    ]);
-    let mut p1 = GeminiPage::new(CdpClient::new(t1)).with_poll_config(fast_poll(3));
-    let e1 = p1
-        .ask(AskRequest {
-            conversation_url: None,
-            model: Some("Missing".into()),
-            prompt: "hi".into(),
-            files: vec![],
-        })
-        .unwrap_err();
-    assert!(matches!(e1, GeminiError::ModelUnavailable(_)));
-
-    // Case 2: Unavailable model
-    let t2 = ScriptedTransport::new(vec![
-        empty(1),
-        empty(2),
-        empty(3),
-        ok(4, json!({"status": "ok"})),
-        ok(5, model_list.clone()),
-    ]);
-    let mut p2 = GeminiPage::new(CdpClient::new(t2)).with_poll_config(fast_poll(3));
-    let e2 = p2
-        .ask(AskRequest {
-            conversation_url: None,
-            model: Some("Locked".into()),
-            prompt: "hi".into(),
-            files: vec![],
-        })
-        .unwrap_err();
-    assert!(matches!(e2, GeminiError::ModelUnavailable(_)));
-
-    // Case 3: Ambiguous prefix
-    let t3 = ScriptedTransport::new(vec![
-        empty(1),
-        empty(2),
-        empty(3),
-        ok(4, json!({"status": "ok"})),
-        ok(5, model_list.clone()),
-    ]);
-    let mut p3 = GeminiPage::new(CdpClient::new(t3)).with_poll_config(fast_poll(3));
-    let e3 = p3
-        .ask(AskRequest {
-            conversation_url: None,
-            model: Some("Pr".into()),
-            prompt: "hi".into(),
-            files: vec![],
-        })
-        .unwrap_err();
-    assert!(matches!(e3, GeminiError::ModelAmbiguous(_)));
-
-    // Case 4: Switch verification mismatch
-    let t4 = ScriptedTransport::new(vec![
-        empty(1),
-        empty(2),
-        empty(3),
-        ok(4, json!({"status": "ok"})),
-        ok(5, model_list),
-        ok(6, json!(true)),
-        ok(7, json!("Fast")),
-    ]);
-    let mut p4 = GeminiPage::new(CdpClient::new(t4)).with_poll_config(fast_poll(3));
-    let e4 = p4
-        .ask(AskRequest {
-            conversation_url: None,
-            model: Some("Pro".into()),
-            prompt: "hi".into(),
-            files: vec![],
-        })
-        .unwrap_err();
-    assert!(matches!(e4, GeminiError::ModelSwitchFailed(_)));
+    for (target, extra, check) in [
+        ("Missing", vec![], "unavailable"),
+        ("Locked", vec![], "unavailable"),
+        ("Lock", vec![], "unavailable"),
+        ("Pr", vec![], "ambiguous"),
+        ("Pro", vec![ok(8, json!(false))], "switch_failed"),
+        ("Pro", vec![ok(8, json!(true)), ok(9, json!("Fast"))], "switch_failed"),
+    ] {
+        let mut seq = nav_ok();
+        seq.push(ok(7, model_list.clone()));
+        seq.extend(extra);
+        let mut p = GeminiPage::new(CdpClient::new(ScriptedTransport::new(seq)))
+            .with_poll_config(fast_poll(3));
+        let err = p
+            .ask(AskRequest {
+                conversation_url: None,
+                model: Some(target.into()),
+                prompt: "hi".into(),
+                files: vec![],
+            })
+            .unwrap_err();
+        let msg = err.to_string();
+        match check {
+            "unavailable" => assert!(matches!(err, GeminiError::ModelUnavailable(_)), "{msg}"),
+            "ambiguous" => assert!(matches!(err, GeminiError::ModelAmbiguous(_)), "{msg}"),
+            "switch_failed" => assert!(matches!(err, GeminiError::ModelSwitchFailed(_)), "{msg}"),
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]
 fn ask_waits_for_dom_and_network_completion() {
-    let t = ScriptedTransport::new(vec![
-        empty(1), // Page.enable
-        empty(2), // Network.enable
-        empty(3), // Page.navigate
-        ok(4, json!({"status": "ok"})),
+    let mut seq = nav_ok();
+    seq.extend([
         ok(
-            5,
+            7,
             json!([
                 {"name": "Fast", "selected": false, "available": true},
                 {"name": "Thinking", "selected": false, "available": true}
             ]),
         ),
-        ok(6, json!(true)), // click Thinking
-        ok(7, json!("Thinking")), // verify active
-        empty(8), // DOM.setFileInputFiles
-        ok(9, json!("Thinking")), // recheck after upload
-        ok(10, json!({"count": 1})), // baseline
-        ok(11, json!(true)), // submit
-        // Poll 1: still generating
-        ok(12, json!({"status": "ok"})),
-        ok(13, json!({"count": 2, "generating": true, "text": "part", "url": "https://gemini.google.com/app/c1"})),
-        // Poll 2: finished DOM, first stable sample
+        ok(8, json!(true)),
+        ok(9, json!("Thinking")),
+        empty(10),
+        ok(11, json!("Thinking")),
+        ok(12, json!({"count": 1})),
+        ok(13, json!(true)),
         ok(14, json!({"status": "ok"})),
-        json!({"method": "Network.loadingFinished", "params": {"requestId": "req1"}}),
-        ok(15, json!({"count": 2, "generating": false, "text": "full answer", "has_thoughts": true, "url": "https://gemini.google.com/app/c1"})),
-        // Poll 3: second stable sample -> done!
+        ok(15, json!({"count": 2, "generating": true, "text": "part", "url": "https://gemini.google.com/app/c1"})),
         ok(16, json!({"status": "ok"})),
-        ok(17, json!({"count": 2, "generating": false, "text": "full answer", "has_thoughts": true, "url": "https://gemini.google.com/app/c1"})),
-        ok(18, json!("Thinking")), // post-send model check
+        json!({"method": "Network.loadingFinished", "params": {"requestId": "req1"}}),
+        ok(17, json!({"count": 2, "generating": false, "text": "full answer", "has_thoughts": false, "url": "https://gemini.google.com/app/c1"})),
+        ok(18, json!({"status": "ok"})),
+        ok(19, json!({"count": 2, "generating": false, "text": "full answer", "has_thoughts": false, "url": "https://gemini.google.com/app/c1"})),
+        ok(20, json!("Thinking")),
     ]);
 
-    let mut page = GeminiPage::new(CdpClient::new(t))
+    let mut page = GeminiPage::new(CdpClient::new(ScriptedTransport::new(seq)))
         .with_target_session("tab1".into())
         .with_poll_config(fast_poll(5));
     let reply = page
         .ask(AskRequest {
             conversation_url: Some("https://gemini.google.com/app/c1".into()),
-            model: Some("Thinking".into()),
+            model: Some("Think".into()),
             prompt: "hello".into(),
             files: vec![PathBuf::from("/tmp/sample.txt")],
         })
@@ -239,25 +221,79 @@ fn ask_waits_for_dom_and_network_completion() {
     assert_eq!(reply.text, "full answer");
     assert_eq!(reply.conversation_url, "https://gemini.google.com/app/c1");
     assert_eq!(reply.active_model, "Thinking");
-    assert!(reply.warnings.is_empty());
+    assert_eq!(reply.warnings.len(), 1);
+}
+
+#[test]
+fn detects_post_send_model_drift_and_network_uncertain_result() {
+    // Post-send drift
+    let mut seq = nav_ok();
+    seq.extend([
+        ok(7, json!([{"name": "Pro", "selected": true, "available": true}])),
+        ok(8, json!("Pro")),
+        ok(9, json!({"count": 0})),
+        ok(10, json!(true)),
+        ok(11, json!({"status": "ok"})),
+        json!({"method": "Network.loadingFinished", "params": {"requestId": "r1"}}),
+        ok(12, json!({"count": 1, "generating": false, "text": "ok", "url": "https://gemini.google.com/app/d1"})),
+        ok(13, json!({"status": "ok"})),
+        ok(14, json!({"count": 1, "generating": false, "text": "ok", "url": "https://gemini.google.com/app/d1"})),
+        ok(15, json!("Fast")),
+    ]);
+    let mut p = GeminiPage::new(CdpClient::new(ScriptedTransport::new(seq)))
+        .with_poll_config(fast_poll(4));
+    let err = p
+        .ask(AskRequest {
+            conversation_url: None,
+            model: Some("Pro".into()),
+            prompt: "hi".into(),
+            files: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(err, GeminiError::ModelDriftDetected { .. }));
+    assert!(err.to_string().contains("MODEL_DRIFT"));
+
+    // Network loadingFailed -> UncertainResult
+    let mut seq2 = nav_ok();
+    seq2.extend([
+        ok(7, json!("Fast")),
+        ok(8, json!({"count": 0})),
+        ok(9, json!(true)),
+        ok(10, json!({"status": "ok"})),
+        json!({"method": "Network.loadingFinished", "params": {"requestId": "r1"}}),
+        json!({"method": "Network.loadingFailed", "params": {"requestId": "r2"}}),
+        ok(11, json!({"count": 1, "generating": false, "text": "ok", "url": "https://gemini.google.com/app/u1"})),
+        ok(12, json!({"status": "ok"})),
+        ok(13, json!({"count": 1, "generating": false, "text": "ok", "url": "https://gemini.google.com/app/u1"})),
+    ]);
+    let mut p2 = GeminiPage::new(CdpClient::new(ScriptedTransport::new(seq2)))
+        .with_poll_config(fast_poll(4));
+    let err2 = p2
+        .ask(AskRequest {
+            conversation_url: None,
+            model: None,
+            prompt: "hi".into(),
+            files: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(err2, GeminiError::UncertainResult { .. }));
+    assert!(err2.to_string().contains("UNCERTAIN_RESULT"));
 }
 
 #[test]
 fn ask_timeout_does_not_resend_prompt() {
-    let t = ScriptedTransport::new(vec![
-        empty(1),
-        empty(2),
-        empty(3),
-        ok(4, json!({"status": "ok"})),
-        ok(5, json!("Fast")),
-        ok(6, json!({"count": 0})),
-        ok(7, json!(true)),
-        ok(8, json!({"status": "ok"})),
-        ok(9, json!({"count": 1, "generating": true, "text": "still...", "url": "https://gemini.google.com/app/t1"})),
+    let mut seq = nav_ok();
+    seq.extend([
+        ok(7, json!("Fast")),
+        ok(8, json!({"count": 0})),
+        ok(9, json!(true)),
         ok(10, json!({"status": "ok"})),
         ok(11, json!({"count": 1, "generating": true, "text": "still...", "url": "https://gemini.google.com/app/t1"})),
+        ok(12, json!({"status": "ok"})),
+        ok(13, json!({"count": 1, "generating": true, "text": "still...", "url": "https://gemini.google.com/app/t1"})),
     ]);
-    let mut page = GeminiPage::new(CdpClient::new(t)).with_poll_config(fast_poll(2));
+    let mut page = GeminiPage::new(CdpClient::new(ScriptedTransport::new(seq)))
+        .with_poll_config(fast_poll(2));
     let err = page
         .ask(AskRequest {
             conversation_url: None,
@@ -268,4 +304,10 @@ fn ask_timeout_does_not_resend_prompt() {
         .unwrap_err();
     assert!(matches!(err, GeminiError::Timeout { partial_len: 8, .. }));
     assert!(err.to_string().contains("submitted=true"));
+
+    // Cover Cdp & Protocol Display
+    let e_cdp = GeminiError::from(CdpError::Closed);
+    assert!(e_cdp.to_string().contains("CDP_ERROR"));
+    let e_proto = GeminiError::Protocol("bad".into());
+    assert!(e_proto.to_string().contains("PROTOCOL_ERROR"));
 }

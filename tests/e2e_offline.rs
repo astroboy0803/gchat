@@ -73,27 +73,39 @@ fn offline_multi_turn_model_switch_and_fail_fast() {
         {"name": "Pro", "selected": false, "available": true}
     ]);
 
-    let mut backend = OfflineBackend(
+    let nav = || {
         vec![
-            // Step 1: models
-            vec![empty(1), empty(2), empty(3), ok(4, json!({"status": "ok"})), ok(5, models_json.clone())],
-            // Step 2: ask --model Pro
-            vec![
-                empty(1), empty(2), empty(3), ok(4, json!({"status": "ok"})),
-                ok(5, models_json.clone()), ok(6, json!(true)), ok(7, json!("Pro")),
-                ok(8, json!({"count": 0})), ok(9, json!(true)),
-                ok(10, json!({"status": "ok"})),
-                json!({"method": "Network.loadingFinished", "params": {"requestId": "r1"}}),
-                ok(11, json!({"count": 1, "generating": false, "text": "ans1", "url": "https://gemini.google.com/app/e2e1"})),
-                ok(12, json!({"status": "ok"})),
-                ok(13, json!({"count": 1, "generating": false, "text": "ans1", "url": "https://gemini.google.com/app/e2e1"})),
-                ok(14, json!("Pro")),
-            ],
-            // Step 3: ask --session <id> --model BadModel -> fail-fast 6
-            vec![empty(1), empty(2), empty(3), ok(4, json!({"status": "ok"})), ok(5, models_json)],
+            empty(1),
+            empty(2),
+            empty(3),
+            empty(4),
+            ok(5, json!(true)),
+            ok(6, json!({"status": "ok"})),
         ]
-        .into(),
-    );
+    };
+
+    let mut s1 = nav();
+    s1.push(ok(7, models_json.clone()));
+
+    let mut s2 = nav();
+    s2.extend([
+        ok(7, models_json.clone()),
+        ok(8, json!(true)),
+        ok(9, json!("Pro")),
+        ok(10, json!({"count": 0})),
+        ok(11, json!(true)),
+        ok(12, json!({"status": "ok"})),
+        json!({"method": "Network.loadingFinished", "params": {"requestId": "r1"}}),
+        ok(13, json!({"count": 1, "generating": false, "text": "ans1", "url": "https://gemini.google.com/app/e2e1"})),
+        ok(14, json!({"status": "ok"})),
+        ok(15, json!({"count": 1, "generating": false, "text": "ans1", "url": "https://gemini.google.com/app/e2e1"})),
+        ok(16, json!("Pro")),
+    ]);
+
+    let mut s3 = nav();
+    s3.push(ok(7, models_json));
+
+    let mut backend = OfflineBackend(vec![s1, s2, s3].into());
 
     let run_cli = |argv: &[&str], b: &mut OfflineBackend| {
         let args: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
