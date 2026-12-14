@@ -1,0 +1,13 @@
+/target/
+.DS_Store
+.claude/
+.codex/
+.mcp.json
+.runtime/
+CLAUDE.md
+*.profraw
+*.profdata
+coverage-report*
+profile/
+sessions.json
+cookies.json

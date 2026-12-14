@@ -1,0 +1,6 @@
+threshold = 90
+measurement_command = 'cargo run --locked --offline --bin coverage-run -- --repo . --work-dir "$GCHAT_COVERAGE_WORK" --report "$GCHAT_COVERAGE_REPORT" --llvm-cov "$LLVM_COV" --llvm-profdata "$LLVM_PROFDATA"'
+test_class = "預設 cargo test --locked；ignored 不計通過"
+tool = "本 repo coverage-run / coverage-gate；與 rustc 配對的 LLVM"
+
+# exclusions 將於建立正式程式與獨立 test.rs 後逐檔補齊並記錄 SHA-256。
