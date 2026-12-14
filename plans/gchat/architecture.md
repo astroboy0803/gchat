@@ -30,7 +30,7 @@
 1. **零明文帳密**：CLI 不接受、不儲存、不記錄 Google 帳號密碼；登入完全由使用者在 `login` 模式親手完成。
 2. **零 TCP 監聽埠**：日常執行（`models`、`ask`）一律走 `--remote-debugging-pipe`，不開任何本地或遠端 TCP 埠。
 3. **隔離資料目錄與 UID 邊界**：Profile 目錄權限 `0700`，`sessions.json` 權限 `0600`，且不納入 repo 版控；絕不觸碰使用者日常 Chrome/Safari 資料夾。`0700`/`0600` 隔離其他 OS 使用者；若呼叫端 Agent（`agy`/`codex`）與 `gchat` 同 UID 且擁有 shell，須知同 UID 行程在作業系統層級仍具讀取權限（欲強隔離須於獨立 OS 使用者／沙箱執行）；另禁止 `--file` 與 `--out` 解析後指向 `data-dir` 內部路徑。
-4. **單一併發保護與乾淨回收**：存取同一個 `--data-dir` 前必須取得專屬檔案鎖（`gchat.lock` 永不 `unlink`／`rename`），Chrome 與臨時登入工具置於獨立 process group，須於子行程完全清理後才釋放鎖。
+4. **單一併發保護與乾淨回收**：Daemon 與人工登入共用 `daemon.lock` 保護 Profile；本機 session 寫入使用 `gchat.lock` 短期鎖，兩個鎖檔永不 `unlink`／`rename`，Chrome 與臨時登入工具置於獨立 process group，須於子行程完全清理後才釋放鎖。
 5. **最小依賴面**：不使用非同步網路框架（無 `tokio`、`hyper`、`reqwest`、`tungstenite`），僅透過標準同步管線 I/O（搭配 `poll` 逾時）與極少數主流 crate（`clap`、`serde`/`serde_json`、`libc`）完成全部功能。
 
 ## 模組劃分與責任（1:1 對應 `specs/`）
@@ -49,13 +49,13 @@
 ## 關鍵工作流設計
 
 ### 1. `ask` 多輪與嚴格模型切換流程
-1. 取得 `data-dir` 檔案鎖；若帶 `--session <id>`，從 `sessions.json` 查出對應 `conversation_url` 與 `last_model`（找不到即報錯退出）。
-2. 以 `--remote-debugging-pipe` 啟動無頭原版 Chrome，導向 `conversation_url`（新對話則為 `https://gemini.google.com/app`）。
+1. 若帶 `--session <id>`，從 `sessions.json` 查出對應 `conversation_url` 與 `last_model`（找不到即報錯退出）。
+2. CLI 連線按需啟動的短命 Daemon，由其持有 Profile 鎖與原版 Chrome。取得同對話鎖與節流時間槽後，各工作 attach 獨立 page target，導向 `conversation_url`（新對話則為 `https://gemini.google.com/app`）。
 3. **頁面健康檢查**：若偵測到 Google 登入頁、CAPTCHA 或限流訊息，立即關閉 Chrome 並回傳 `AUTH_REQUIRED` / `RATE_LIMITED`（非零結束碼）。
 4. **嚴格模型切換**：決定目標模型（`--model` 優先，否則沿用既有 session 的 `last_model`）；若指定目標模型，開啟即時選單核對名稱並點擊切換，切換後再次讀回選單顯示值確認生效；**若找不到、不可用或驗證不符，立刻失敗退出，絕不送出 prompt**。
 5. 若帶 `--file <path>`，先檢查檔案存在並透過 DOM 上傳，等待附件處理完成。
 6. 送出 prompt，同時監聽 CDP 網路事件（`StreamGenerate` / `batchexecute`）與 DOM 狀態（Stop 按鈕消失＋回覆文字穩定），待交叉確認完成後擷取最終正文與最新 `conversation_url`。
-7. 以原子寫入更新 `sessions.json`（`0600`），關閉 Chrome、釋放鎖，向 stdout 輸出精簡結果。
+7. 工作結束後關閉該分頁；CLI 短期取得資料鎖並原子更新 `sessions.json`（`0600`），向 stdout 輸出精簡結果。Daemon 待所有任務結束且閒置達設定秒數後，回收 Chrome、socket 與 Profile 鎖。
 
 ### 2. 可測試性設計（滿足逐檔 90% Coverage Gate）
 - `cdp` 層將底層讀寫抽象為 `CdpTransport` trait，業務層（`gemini`、`cli`）完全不直接綁死真實 Chrome 程序。

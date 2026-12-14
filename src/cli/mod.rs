@@ -1,8 +1,9 @@
-use crate::cdp::CdpClient;
+use crate::cdp::{CdpClient, FdPipeTransport, SharedPipeTransport};
 use crate::chrome::{
     build_headless_args, build_login_plan, prepare_profile_dir, resolve_chrome_binary,
     ChromeProcess, TargetOs,
 };
+use crate::daemon::{DaemonClient, DaemonRequest, DaemonResponse, DaemonServer};
 use crate::gemini::{AskRequest, AskResponse, GeminiError, GeminiPage, ModelInfo};
 use crate::session::{SessionRecord, SessionStore};
 use crate::tools::atomic_file::ensure_private_dir;
@@ -11,6 +12,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,7 +32,11 @@ pub mod exit_code {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "gchat", version, about = "Minimal Rust CLI for gemini.google.com via official Chrome CDP pipe")]
+#[command(
+    name = "gchat",
+    version,
+    about = "Minimal Rust CLI for gemini.google.com via official Chrome CDP pipe"
+)]
 pub struct Cli {
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
@@ -89,8 +95,22 @@ pub enum SessionsAction {
 }
 
 pub trait Backend {
-    fn login(&mut self, data_dir: &Path, chrome_bin: Option<&Path>, novnc_port: u16) -> Result<String, GeminiError>;
-    fn list_models(&mut self, data_dir: &Path, chrome_bin: Option<&Path>, use_xvfb: bool) -> Result<Vec<ModelInfo>, GeminiError>;
+    fn coordinates_requests(&self) -> bool {
+        false
+    }
+    fn configure(&mut self, _min_interval: u64, _idle: u64) {}
+    fn login(
+        &mut self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        novnc_port: u16,
+    ) -> Result<String, GeminiError>;
+    fn list_models(
+        &mut self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        use_xvfb: bool,
+    ) -> Result<Vec<ModelInfo>, GeminiError>;
     fn ask(
         &mut self,
         data_dir: &Path,
@@ -100,16 +120,127 @@ pub trait Backend {
     ) -> Result<AskResponse, GeminiError>;
 }
 
-pub struct ChromeBackend;
+fn attach_page<T: crate::cdp::CdpTransport>(cdp: &mut CdpClient<T>) -> Result<String, GeminiError> {
+    use serde_json::json;
+    let timeout = std::time::Duration::from_secs(30);
+    let targets = cdp.call("Target.getTargets", json!({}), None, timeout)?;
+    let target = targets
+        .get("targetInfos")
+        .and_then(|v| v.as_array())
+        .and_then(|items| items.iter().find(|v| v["type"] == "page"))
+        .and_then(|v| v["targetId"].as_str())
+        .map(str::to_owned);
+    let target = match target {
+        Some(id) => id,
+        None => cdp
+            .call(
+                "Target.createTarget",
+                json!({"url":"about:blank"}),
+                None,
+                timeout,
+            )?
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| GeminiError::Protocol("missing targetId".into()))?
+            .to_owned(),
+    };
+    attach_target(cdp, &target)
+}
 
-impl Backend for ChromeBackend {
-    fn login(&mut self, data_dir: &Path, chrome_bin: Option<&Path>, novnc_port: u16) -> Result<String, GeminiError> {
+fn attach_target<T: crate::cdp::CdpTransport>(
+    cdp: &mut CdpClient<T>,
+    target: &str,
+) -> Result<String, GeminiError> {
+    use serde_json::json;
+    cdp.call(
+        "Target.attachToTarget",
+        json!({"targetId":target,"flatten":true}),
+        None,
+        std::time::Duration::from_secs(30),
+    )?
+    .get("sessionId")
+    .and_then(|v| v.as_str())
+    .map(str::to_owned)
+    .ok_or_else(|| GeminiError::Protocol("missing target sessionId".into()))
+}
+
+type PagePipe = SharedPipeTransport<FdPipeTransport>;
+
+#[derive(Default)]
+struct DirectChromeBackend {
+    browser: std::sync::Mutex<Option<(ChromeProcess, PagePipe)>>,
+}
+
+impl DirectChromeBackend {
+    fn with_page<R>(
+        &self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        use_xvfb: bool,
+        operation: impl FnOnce(&mut GeminiPage<PagePipe>) -> Result<R, GeminiError>,
+    ) -> Result<R, GeminiError> {
+        let mut browser = self.browser.lock().unwrap();
+        let first = browser.is_none();
+        if first {
+            let profile = data_dir.join("profile");
+            prepare_profile_dir(&profile).map_err(|e| GeminiError::Protocol(e.to_string()))?;
+            let env_bin = std::env::var("GCHAT_CHROME_BIN").ok();
+            let bin =
+                resolve_chrome_binary(chrome_bin, env_bin.as_deref(), TargetOs::current(), |p| {
+                    p.exists()
+                })
+                .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+            let (process, transport) =
+                ChromeProcess::spawn_pipe_command(&bin, &build_headless_args(&profile, use_xvfb))
+                    .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+            *browser = Some((process, SharedPipeTransport::new(transport)));
+        }
+        let mut cdp = CdpClient::new(browser.as_ref().unwrap().1.fork());
+        let sid = if first {
+            attach_page(&mut cdp)?
+        } else {
+            let target = cdp.call(
+                "Target.createTarget",
+                serde_json::json!({"url":"about:blank"}),
+                None,
+                std::time::Duration::from_secs(30),
+            )?;
+            let target = target["targetId"]
+                .as_str()
+                .ok_or_else(|| GeminiError::Protocol("missing targetId".into()))?;
+            attach_target(&mut cdp, target)?
+        };
+        drop(browser);
+        let mut page = GeminiPage::new(cdp).with_target_session(sid.clone());
+        let result = operation(&mut page);
+        let mut cdp = page.into_client();
+        let _ = cdp.call(
+            "Page.close",
+            serde_json::json!({}),
+            Some(&sid),
+            std::time::Duration::from_secs(3),
+        );
+        result
+    }
+}
+
+impl Backend for DirectChromeBackend {
+    fn login(
+        &mut self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        novnc_port: u16,
+    ) -> Result<String, GeminiError> {
         let profile = data_dir.join("profile");
         prepare_profile_dir(&profile).map_err(|e| GeminiError::Protocol(e.to_string()))?;
         let env_bin = std::env::var("GCHAT_CHROME_BIN").ok();
-        let bin = resolve_chrome_binary(chrome_bin, env_bin.as_deref(), TargetOs::current(), |p| p.exists())
-            .map_err(|e| GeminiError::Protocol(e.to_string()))?;
-        let has_display = std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+        let bin = resolve_chrome_binary(chrome_bin, env_bin.as_deref(), TargetOs::current(), |p| {
+            p.exists()
+        })
+        .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+        let has_display = std::env::var("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
         let plan = build_login_plan(&profile, TargetOs::current(), has_display, novnc_port);
         if plan.use_novnc {
             Ok(format!(
@@ -127,19 +258,13 @@ impl Backend for ChromeBackend {
         }
     }
 
-    fn list_models(&mut self, data_dir: &Path, chrome_bin: Option<&Path>, use_xvfb: bool) -> Result<Vec<ModelInfo>, GeminiError> {
-        let profile = data_dir.join("profile");
-        prepare_profile_dir(&profile).map_err(|e| GeminiError::Protocol(e.to_string()))?;
-        let env_bin = std::env::var("GCHAT_CHROME_BIN").ok();
-        let bin = resolve_chrome_binary(chrome_bin, env_bin.as_deref(), TargetOs::current(), |p| p.exists())
-            .map_err(|e| GeminiError::Protocol(e.to_string()))?;
-        let args = build_headless_args(&profile, use_xvfb);
-        let (mut proc_guard, transport) =
-            ChromeProcess::spawn_pipe_command(&bin, &args).map_err(|e| GeminiError::Protocol(e.to_string()))?;
-        let mut page = GeminiPage::new(CdpClient::new(transport));
-        let res = page.list_models();
-        proc_guard.shutdown(std::time::Duration::from_secs(3));
-        res
+    fn list_models(
+        &mut self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        use_xvfb: bool,
+    ) -> Result<Vec<ModelInfo>, GeminiError> {
+        self.with_page(data_dir, chrome_bin, use_xvfb, |page| page.list_models())
     }
 
     fn ask(
@@ -149,18 +274,164 @@ impl Backend for ChromeBackend {
         use_xvfb: bool,
         req: AskRequest,
     ) -> Result<AskResponse, GeminiError> {
-        let profile = data_dir.join("profile");
-        prepare_profile_dir(&profile).map_err(|e| GeminiError::Protocol(e.to_string()))?;
-        let env_bin = std::env::var("GCHAT_CHROME_BIN").ok();
-        let bin = resolve_chrome_binary(chrome_bin, env_bin.as_deref(), TargetOs::current(), |p| p.exists())
+        self.with_page(data_dir, chrome_bin, use_xvfb, |page| page.ask(req))
+    }
+}
+
+/// CLI 前端；業務透過短命背景程序統一協調。
+pub struct ChromeBackend {
+    min_interval: u64,
+    idle: u64,
+}
+
+impl Default for ChromeBackend {
+    fn default() -> Self {
+        Self {
+            min_interval: 10,
+            idle: 120,
+        }
+    }
+}
+
+fn wire_response<T: Serialize>(result: Result<T, GeminiError>) -> DaemonResponse {
+    let result = result.map_err(|e| match e {
+        GeminiError::Cdp(_) => GeminiError::Protocol(e.to_string()),
+        other => other,
+    });
+    DaemonResponse {
+        ok: result.is_ok(),
+        message: serde_json::to_string(&result).unwrap(),
+    }
+}
+
+fn serve_daemon(data_dir: &Path, min: u64, idle: u64) -> Result<(), GeminiError> {
+    let _lock = FileLock::try_acquire(&data_dir.join("daemon.lock"))
+        .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+    let backend = DirectChromeBackend::default();
+    let data = data_dir.to_path_buf();
+    let server = DaemonServer::start_with_handler(
+        data_dir.join("gchat.sock"),
+        std::time::Duration::from_secs(min),
+        std::time::Duration::from_secs(idle),
+        move |req| match req {
+            DaemonRequest::Models {
+                chrome_bin,
+                use_xvfb,
+            } => wire_response(
+                backend.with_page(&data, chrome_bin.as_deref(), use_xvfb, |p| p.list_models()),
+            ),
+            DaemonRequest::Ask {
+                chrome_bin,
+                use_xvfb,
+                request,
+            } => wire_response(
+                backend.with_page(&data, chrome_bin.as_deref(), use_xvfb, |p| p.ask(request)),
+            ),
+            _ => DaemonResponse {
+                ok: false,
+                message: "unexpected control request".into(),
+            },
+        },
+    )
+    .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+    server.wait();
+    Ok(())
+}
+
+impl ChromeBackend {
+    fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        data_dir: &Path,
+        req: DaemonRequest,
+    ) -> Result<T, GeminiError> {
+        let client = DaemonClient::new(data_dir.join("gchat.sock"));
+        // Ping 不送業務，只有連線失敗才允許啟動；已送出的 Ask 絕不重送。
+        if client.ping().is_err() {
+            ensure_private_dir(data_dir).map_err(|e| GeminiError::Protocol(e.to_string()))?;
+            std::process::Command::new(
+                std::env::current_exe().map_err(|e| GeminiError::Protocol(e.to_string()))?,
+            )
+            .arg("--gchat-daemon")
+            .arg(data_dir)
+            .arg(self.min_interval.to_string())
+            .arg(self.idle.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|e| GeminiError::Protocol(e.to_string()))?;
-        let args = build_headless_args(&profile, use_xvfb);
-        let (mut proc_guard, transport) =
-            ChromeProcess::spawn_pipe_command(&bin, &args).map_err(|e| GeminiError::Protocol(e.to_string()))?;
-        let mut page = GeminiPage::new(CdpClient::new(transport));
-        let res = page.ask(req);
-        proc_guard.shutdown(std::time::Duration::from_secs(3));
-        res
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while client.ping().is_err() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(GeminiError::Protocol("daemon startup timed out".into()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let known_url = match &req {
+            DaemonRequest::Ask { request, .. } => {
+                request.conversation_url.clone().unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        let response = client
+            .send(&req)
+            .map_err(|e| GeminiError::UncertainResult {
+                reason: format!("daemon connection failed; do not resend: {e}"),
+                conversation_url: known_url,
+            })?;
+        serde_json::from_str::<Result<T, GeminiError>>(&response.message)
+            .map_err(|e| GeminiError::Protocol(format!("invalid daemon response: {e}")))?
+    }
+}
+
+impl Backend for ChromeBackend {
+    fn coordinates_requests(&self) -> bool {
+        true
+    }
+    fn configure(&mut self, min: u64, idle: u64) {
+        self.min_interval = min;
+        self.idle = idle;
+    }
+    fn login(
+        &mut self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        port: u16,
+    ) -> Result<String, GeminiError> {
+        let _profile_lock = FileLock::try_acquire(&data_dir.join("daemon.lock"))
+            .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+        DirectChromeBackend::default().login(data_dir, chrome_bin, port)
+    }
+    fn list_models(
+        &mut self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        use_xvfb: bool,
+    ) -> Result<Vec<ModelInfo>, GeminiError> {
+        self.request(
+            data_dir,
+            DaemonRequest::Models {
+                chrome_bin: chrome_bin.map(Path::to_path_buf),
+                use_xvfb,
+            },
+        )
+    }
+    fn ask(
+        &mut self,
+        data_dir: &Path,
+        chrome_bin: Option<&Path>,
+        use_xvfb: bool,
+        request: AskRequest,
+    ) -> Result<AskResponse, GeminiError> {
+        self.request(
+            data_dir,
+            DaemonRequest::Ask {
+                chrome_bin: chrome_bin.map(Path::to_path_buf),
+                use_xvfb,
+                request,
+            },
+        )
     }
 }
 
@@ -177,8 +448,27 @@ struct AskJsonOutput {
 }
 
 pub fn run_from_env() -> i32 {
-    let args: Vec<String> = std::env::args().collect();
-    let mut backend = ChromeBackend;
+    run_process_args(std::env::args().collect())
+}
+
+fn run_process_args(args: Vec<String>) -> i32 {
+    if args.get(1).map(String::as_str) == Some("--gchat-daemon") {
+        return match (
+            args.get(2),
+            args.get(3).and_then(|s| s.parse().ok()),
+            args.get(4).and_then(|s| s.parse().ok()),
+        ) {
+            (Some(data), Some(min), Some(idle)) => match serve_daemon(Path::new(data), min, idle) {
+                Ok(()) => exit_code::OK,
+                Err(e) => {
+                    eprintln!("{e}");
+                    exit_code::GENERAL_ERROR
+                }
+            },
+            _ => exit_code::INVALID_INPUT,
+        };
+    }
+    let mut backend = ChromeBackend::default();
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
@@ -210,6 +500,7 @@ where
         }
     };
 
+    backend.configure(cli.min_interval_secs, cli.idle_secs);
     let data_dir = resolve_data_dir(cli.data_dir.as_deref());
     let sessions_path = data_dir.join("sessions.json");
     let store = SessionStore::new(&sessions_path);
@@ -268,7 +559,11 @@ where
             }
         }
         Commands::Models => {
-            let _lock = match acquire_data_lock(&data_dir, stderr) {
+            let _lock = match if backend.coordinates_requests() {
+                Ok(None)
+            } else {
+                acquire_data_lock(&data_dir, stderr).map(Some)
+            } {
                 Ok(l) => l,
                 Err(code) => return code,
             };
@@ -279,7 +574,11 @@ where
                     } else {
                         for m in models {
                             let mark = if m.selected { "*" } else { " " };
-                            let avail = if m.available { "available" } else { "unavailable" };
+                            let avail = if m.available {
+                                "available"
+                            } else {
+                                "unavailable"
+                            };
                             let _ = writeln!(stdout, "{mark}\t{}\t{avail}", m.name);
                         }
                     }
@@ -302,7 +601,10 @@ where
                 return exit_code::INVALID_INPUT;
             }
             if prompt_stdin && prompt.is_some() {
-                let _ = writeln!(stderr, "provide either <prompt> or --prompt-stdin, not both");
+                let _ = writeln!(
+                    stderr,
+                    "provide either <prompt> or --prompt-stdin, not both"
+                );
                 return exit_code::INVALID_INPUT;
             }
             let prompt_text = if prompt_stdin {
@@ -315,7 +617,10 @@ where
             } else if let Some(p) = prompt {
                 p
             } else {
-                let _ = writeln!(stderr, "prompt is required (pass <prompt> or --prompt-stdin)");
+                let _ = writeln!(
+                    stderr,
+                    "prompt is required (pass <prompt> or --prompt-stdin)"
+                );
                 return exit_code::INVALID_INPUT;
             };
             if prompt_text.trim().is_empty() {
@@ -324,7 +629,11 @@ where
             }
 
             if ensure_private_dir(&data_dir).is_err() {
-                let _ = writeln!(stderr, "failed to initialize data dir: {}", data_dir.display());
+                let _ = writeln!(
+                    stderr,
+                    "failed to initialize data dir: {}",
+                    data_dir.display()
+                );
                 return exit_code::GENERAL_ERROR;
             }
 
@@ -334,13 +643,25 @@ where
                     return exit_code::INVALID_INPUT;
                 }
                 if is_inside_dir(f, &data_dir) {
-                    let _ = writeln!(stderr, "refusing to attach file inside data-dir: {}", f.display());
+                    let _ = writeln!(
+                        stderr,
+                        "refusing to attach file inside data-dir: {}",
+                        f.display()
+                    );
                     return exit_code::INVALID_INPUT;
                 }
             }
             if let Some(ref out_p) = out {
-                if is_inside_dir(out_p, &data_dir) {
-                    let _ = writeln!(stderr, "refusing to write --out inside data-dir: {}", out_p.display());
+                if fs::symlink_metadata(out_p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                    || is_inside_dir(out_p, &data_dir)
+                {
+                    let _ = writeln!(
+                        stderr,
+                        "refusing to write --out inside data-dir: {}",
+                        out_p.display()
+                    );
                     return exit_code::INVALID_INPUT;
                 }
             }
@@ -361,7 +682,11 @@ where
                 None
             };
 
-            let _lock = match acquire_data_lock(&data_dir, stderr) {
+            let _lock = match if backend.coordinates_requests() {
+                Ok(None)
+            } else {
+                acquire_data_lock(&data_dir, stderr).map(Some)
+            } {
                 Ok(l) => l,
                 Err(code) => return code,
             };
@@ -379,6 +704,21 @@ where
                 Err(e) => return map_gemini_error(e, stderr),
             };
 
+            let _save_lock = if !once && backend.coordinates_requests() {
+                match acquire_data_lock(&data_dir, stderr) {
+                    Ok(lock) => Some(lock),
+                    Err(code) => {
+                        let _ = writeln!(
+                            stderr,
+                            "session persistence failed: submitted=true url={}",
+                            resp.conversation_url
+                        );
+                        return code;
+                    }
+                }
+            } else {
+                None
+            };
             let saved_session_id = if once {
                 None
             } else {
@@ -405,8 +745,16 @@ where
                 Some(sid)
             };
 
+            drop(_save_lock);
             let out_path_str = if let Some(ref out_p) = out {
-                if let Err(e) = fs::write(out_p, resp.text.as_bytes()) {
+                if let Err(e) = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(out_p)
+                    .and_then(|mut f| f.write_all(resp.text.as_bytes()))
+                {
                     let _ = writeln!(
                         stderr,
                         "failed to write --out (submitted=true url={}): {e}",
@@ -424,7 +772,11 @@ where
                     session_id: saved_session_id,
                     model: resp.active_model,
                     conversation_url: resp.conversation_url,
-                    text: if out_path_str.is_some() { None } else { Some(resp.text) },
+                    text: if out_path_str.is_some() {
+                        None
+                    } else {
+                        Some(resp.text)
+                    },
                     out_path: out_path_str,
                     warnings: resp.warnings,
                 };

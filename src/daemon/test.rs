@@ -25,7 +25,10 @@ fn pacing_gate_releases_one_per_interval() {
     assert_eq!(gate.reserve_wait(t0), Duration::from_secs(20));
 
     // After enough time passes, next acquire is immediate again.
-    assert_eq!(gate.reserve_wait(t0 + Duration::from_secs(35)), Duration::ZERO);
+    assert_eq!(
+        gate.reserve_wait(t0 + Duration::from_secs(35)),
+        Duration::ZERO
+    );
 
     let zero_gate = PacingGate::new(Duration::ZERO);
     zero_gate.acquire();
@@ -68,7 +71,10 @@ fn unix_socket_enforces_0600_and_graceful_shutdown() {
     let sock = root.join("gchat.sock");
     let server = DaemonServer::start(&sock).unwrap();
     assert_eq!(server.socket_path(), sock.as_path());
-    assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
     let client = DaemonClient::new(&sock);
     let pong = client.ping().unwrap();
@@ -80,4 +86,61 @@ fn unix_socket_enforces_0600_and_graceful_shutdown() {
     server.join();
     assert!(!sock.exists());
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn business_requests_are_paced_and_idle_shutdown() {
+    use super::{DaemonRequest, DaemonResponse};
+    use crate::gemini::AskRequest;
+    use std::sync::{Arc, Mutex};
+    let root = temp_dir("business");
+    let sock = root.join("gchat.sock");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let server = DaemonServer::start_with_handler(
+        &sock,
+        Duration::from_millis(30),
+        Duration::from_millis(30),
+        move |r| {
+            seen.lock().unwrap().push((Instant::now(), r));
+            DaemonResponse {
+                ok: true,
+                message: "result".into(),
+            }
+        },
+    )
+    .unwrap();
+    let client = DaemonClient::new(&sock);
+    assert!(
+        client
+            .send(&DaemonRequest::Models {
+                chrome_bin: None,
+                use_xvfb: false
+            })
+            .unwrap()
+            .ok
+    );
+    let request = AskRequest {
+        conversation_url: Some("https://gemini.google.com/app/test".into()),
+        model: Some("Pro".into()),
+        prompt: "synthetic".into(),
+        files: vec![],
+    };
+    assert!(
+        client
+            .send(&DaemonRequest::Ask {
+                chrome_bin: None,
+                use_xvfb: false,
+                request: request.clone()
+            })
+            .unwrap()
+            .ok
+    );
+    server.wait();
+    let seen = calls.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].0.duration_since(seen[0].0) >= Duration::from_millis(25));
+    assert!(matches!(&seen[1].1, DaemonRequest::Ask {request:r,..} if r == &request));
+    assert!(!sock.exists());
+    fs::remove_dir_all(root).unwrap();
 }

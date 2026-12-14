@@ -9,7 +9,7 @@
 本目標負責：
 
 - 解析全域旗標（`--data-dir`、`--chrome-bin`、`--xvfb`、`--min-interval-secs`、`--idle-secs`、`--json`）與 4 個子指令：`login`、`models`、`ask`、`sessions`。
-- 執行操作前取得 `FileLock`，結束時自動釋放。
+- 登入與本機資料更新以 `FileLock` 保護；models／ask 交由短命 Daemon 協調 Profile 與分頁。
 - 依 `--json` 或預設精簡純文字輸出結果；若指定 `--out <path>` 則將正文寫入檔案以節省呼叫端 Token。
 - 定義穩定的結束碼契約（`0` 成功、`2` 參數/輸入錯誤、`3` 鎖忙碌、`4` 需登入/CAPTCHA、`5` 限流、`6` 模型不可用/切換失敗、`7` 逾時、`1` 其他系統/CDP 錯誤）。
 
@@ -81,20 +81,21 @@
 
 行為規則：
 
-- 取得 `FileLock`，透過後端呼叫 `list_models()`。
+- 透過短命 Daemon 呼叫 `list_models()`；按需啟動、節流與閒置關閉依 [daemon](../daemon/spec.md) `DM-01`–`DM-04`。
 - 預設每行輸出 `<name>\t<selected/available>`；`--json` 輸出精簡 JSON 陣列。
 
 #### CLI-03：`gchat ask`
 
 行為規則：
 
+- 透過短命 Daemon 取得同對話協調鎖與節流時間槽；完成後取得本機資料鎖更新 session，不在生成期間鎖住整個資料目錄。
 - 支援位置參數 `<prompt>` 或 `--prompt-stdin`（兩者擇一，皆缺或皆給回傳結束碼 `2`；空 prompt 回傳 `2`）。
 - 支援一次性模式 `--once`（與 `--session` 互斥；兩者同時給回傳結束碼 `2`）：開新對話問完即結束，**不寫入本機 `sessions.json`**。
 - 若帶 `--session <id>`，先查 `sessions.json`（找不到回傳結束碼 `2`，不偷偷開新對話）；未帶 `--model` 時自動沿用該 session 的 `last_model`；帶 `--model` 則強制切換。
 - 若未帶 `--session` 且未帶 `--once`，成功後自動產生新的唯一 `session_id` 並寫入 `sessions.json`（`0600`）。
 - 預設輸出：stdout 輸出精簡正文，若建立新 session 則於 stderr 印出 `session=<id> model=<name>`（避免污染正文管線，同時讓 Agent 易讀）；`--json` 則全數結構化輸出於 stdout。
 - 路徑安全禁區：對 `--file` 與 `--out` 執行路徑正規化（含 symlink 解析），**禁止指向 `--data-dir` 內部任何路徑**（保護 `profile/`、`gchat.lock` 與 `sessions.json`），違規回傳結束碼 `2`。
-- 若指定 `--out <path>`，以一般檔案寫入（不修改使用者輸出目錄權限），stdout 僅輸出摘要與路徑，最大化節省呼叫端 Token。
+- 若指定 `--out <path>`，最後一層為 symlink（含懸空連結）時在送出前以結束碼 `2` 拒絕。寫檔使用 `O_NOFOLLOW` 防止檢查後遭置換；不改動父目錄權限，stdout 僅輸出摘要與路徑。
 - 若送出後發生逾時、`ModelDriftDetected`、`UncertainResult` 或本機寫檔失敗，錯誤輸出必須包含 `submitted=true` 與已知 `conversation_url`，明確告知呼叫端禁止盲目重送。
 
 #### CLI-04：`gchat sessions`
@@ -125,3 +126,7 @@
 |---|---|
 | 程式位置 | `src/cli/mod.rs`、`src/main.rs`（單元測試位於 `src/cli/test.rs`、`src/main/test.rs`） |
 | 執行平台與必要能力 | Rust 1.100+；透過可注入 `Backend` trait 讓預設測試完全離線執行 |
+
+### Page target 接線
+
+Chrome pipe 首次連線先 `Target.getTargets`，選 `type == "page"` 的 target；無 page 時以 `Target.createTarget` 建立 `about:blank`。再以 `flatten:true` attach，後續 GeminiPage 呼叫帶回傳的 `sessionId`。後續工作各自建立並 attach 新 page，結束後關閉該 page；共用 pipe 分派依 [cdp](../cdp/spec.md)。Chrome 保留至 Daemon 閒置退出。

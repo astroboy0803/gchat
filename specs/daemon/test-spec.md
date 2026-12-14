@@ -77,3 +77,8 @@
 | DM-T02 | `src/daemon/test.rs`／`daemon::test::coordinator_serializes_same_session_allows_distinct` | 單元 | 預設 | `SessionCoordinator` | `acquire_session` | 同 session 串行、異 session 與 `--once` 並發通過 | 無 |
 | DM-T03 | `src/daemon/test.rs`／`daemon::test::idle_tracker_triggers_only_when_zero_active_and_elapsed` | 單元 | 預設 | 假時鐘 `IdleTracker` | `should_shutdown` | 活躍不關、逾時歸零才關 | 無 |
 | DM-T04 | `src/daemon/test.rs`／`daemon::test::unix_socket_enforces_0600_and_graceful_shutdown` | 單元 | 預設 | 暫存目錄 `DaemonServer` | `DaemonClient::ping`, `shutdown` | mode `0600`、優雅退出並刪 socket | 移除暫存目錄 |
+
+### DM-T05：業務分派、節流與閒置關閉
+
+Given 合成業務 handler 與短時間 min_interval、idle_secs，When 經 socket 連續送出 Models 與 Ask，Then handler 收到完整輸入、放行間隔滿足設定，最後無任務時自動移除 socket。
+單元／預設：`src/daemon/test.rs`／`business_requests_are_paced_and_idle_shutdown`；暫存 socket、合成 handler，完成後移除目錄。

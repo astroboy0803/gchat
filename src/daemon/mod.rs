@@ -124,6 +124,15 @@ impl IdleTracker {
 pub enum DaemonRequest {
     Ping,
     Shutdown,
+    Models {
+        chrome_bin: Option<PathBuf>,
+        use_xvfb: bool,
+    },
+    Ask {
+        chrome_bin: Option<PathBuf>,
+        use_xvfb: bool,
+        request: crate::gemini::AskRequest,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,41 +149,85 @@ pub struct DaemonServer {
 
 impl DaemonServer {
     pub fn start(socket_path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::start_with_handler(
+            socket_path,
+            Duration::ZERO,
+            Duration::from_secs(120),
+            |_| DaemonResponse {
+                ok: false,
+                message: "no business handler".into(),
+            },
+        )
+    }
+
+    pub fn start_with_handler(
+        socket_path: impl Into<PathBuf>,
+        min_interval: Duration,
+        idle: Duration,
+        handler: impl Fn(DaemonRequest) -> DaemonResponse + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let socket_path = socket_path.into();
         if let Some(parent) = socket_path.parent() {
             ensure_private_dir(parent)?;
         }
         if socket_path.exists() {
-            let _ = fs::remove_file(&socket_path);
+            fs::remove_file(&socket_path)?;
         }
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let sock_bg = socket_path.clone();
-
+        let handler = Arc::new(handler);
+        let tracker = Arc::new(Mutex::new(IdleTracker::new(idle, Instant::now())));
+        let gate = Arc::new(PacingGate::new(min_interval));
+        let coord = Arc::new(SessionCoordinator::new());
         let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = handle_connection(stream, &stop_bg);
+                        tracker.lock().unwrap().begin_job(Instant::now());
+                        let (tracker, stop, handler, gate, coord) = (
+                            tracker.clone(),
+                            stop_bg.clone(),
+                            handler.clone(),
+                            gate.clone(),
+                            coord.clone(),
+                        );
+                        workers.push(thread::spawn(move || {
+                            let _ = handle_connection(stream, &stop, &gate, &coord, &*handler);
+                            tracker.lock().unwrap().end_job(Instant::now());
+                        }));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if tracker.lock().unwrap().should_shutdown(Instant::now()) {
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
                 }
+                workers.retain(|w| !w.is_finished());
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
             let _ = fs::remove_file(&sock_bg);
         });
-
         Ok(Self {
             socket_path,
             stop,
             handle: Some(handle),
         })
+    }
+
+    /// 等待閒置或 shutdown 自動停止。
+    pub fn wait(mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -199,8 +252,16 @@ impl Drop for DaemonServer {
     }
 }
 
-fn handle_connection(mut stream: UnixStream, stop: &AtomicBool) -> io::Result<()> {
+fn handle_connection(
+    mut stream: UnixStream,
+    stop: &AtomicBool,
+    gate: &PacingGate,
+    coord: &SessionCoordinator,
+    handler: &dyn Fn(DaemonRequest) -> DaemonResponse,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut line = String::new();
     {
         let mut reader = BufReader::new(&stream);
@@ -217,6 +278,16 @@ fn handle_connection(mut stream: UnixStream, stop: &AtomicBool) -> io::Result<()
                 ok: true,
                 message: "shutting_down".into(),
             }
+        }
+        Ok(req) => {
+            let key = match &req {
+                DaemonRequest::Ask { request, .. } => request.conversation_url.as_deref(),
+                _ => None,
+            };
+            let lock = coord.acquire_session(key);
+            let _guard = lock.as_ref().map(|m| m.lock().unwrap());
+            gate.acquire();
+            handler(req)
         }
         Err(e) => DaemonResponse {
             ok: false,
@@ -250,8 +321,7 @@ impl DaemonClient {
         let mut resp = String::new();
         let mut reader = BufReader::new(&stream);
         reader.read_line(&mut resp)?;
-        serde_json::from_str(resp.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        serde_json::from_str(resp.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     pub fn ping(&self) -> io::Result<DaemonResponse> {

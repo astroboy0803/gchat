@@ -21,6 +21,17 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 struct ReplayTransport(VecDeque<Value>);
+fn ready_script(mut script: Vec<Value>) -> VecDeque<Value> {
+    for v in &mut script {
+        if let Some(id) = v["id"].as_u64() {
+            if id >= 5 {
+                v["id"] = json!(id + 1);
+            }
+        }
+    }
+    script.insert(4, ok(5, json!(true)));
+    script.into()
+}
 impl CdpTransport for ReplayTransport {
     fn send_frame(&mut self, _raw: &str) -> Result<(), CdpError> {
         Ok(())
@@ -39,18 +50,30 @@ impl Backend for OfflineBackend {
     fn login(&mut self, _: &Path, _: Option<&Path>, _: u16) -> Result<String, GeminiError> {
         Ok("ok".into())
     }
-    fn list_models(&mut self, _: &Path, _: Option<&Path>, _: bool) -> Result<Vec<ModelInfo>, GeminiError> {
+    fn list_models(
+        &mut self,
+        _: &Path,
+        _: Option<&Path>,
+        _: bool,
+    ) -> Result<Vec<ModelInfo>, GeminiError> {
         let script = self.0.pop_front().unwrap();
-        let mut page = GeminiPage::new(CdpClient::new(ReplayTransport(script.into())));
+        let mut page = GeminiPage::new(CdpClient::new(ReplayTransport(ready_script(script))));
         page.list_models()
     }
-    fn ask(&mut self, _: &Path, _: Option<&Path>, _: bool, req: AskRequest) -> Result<AskResponse, GeminiError> {
+    fn ask(
+        &mut self,
+        _: &Path,
+        _: Option<&Path>,
+        _: bool,
+        req: AskRequest,
+    ) -> Result<AskResponse, GeminiError> {
         let script = self.0.pop_front().unwrap();
-        let mut page = GeminiPage::new(CdpClient::new(ReplayTransport(script.into())))
+        let mut page = GeminiPage::new(CdpClient::new(ReplayTransport(ready_script(script))))
             .with_poll_config(PollConfig {
                 max_polls: 4,
                 poll_interval: Duration::ZERO,
                 required_stable_polls: 2,
+                stable_duration: Duration::ZERO,
             });
         page.ask(req)
     }
@@ -95,6 +118,8 @@ fn offline_multi_turn_model_switch_and_fail_fast() {
         ok(10, json!({"count": 0})),
         ok(11, json!(true)),
         ok(12, json!({"status": "ok"})),
+        json!({"method":"Network.requestWillBeSent","params":{"requestId":"r1","request":{"url":"https://example/StreamGenerate"}}}),
+        json!({"method":"Network.responseReceived","params":{"requestId":"r1","response":{"status":200}}}),
         json!({"method": "Network.loadingFinished", "params": {"requestId": "r1"}}),
         ok(13, json!({"count": 1, "generating": false, "text": "ans1", "url": "https://gemini.google.com/app/e2e1"})),
         ok(14, json!({"status": "ok"})),
@@ -113,24 +138,60 @@ fn offline_multi_turn_model_switch_and_fail_fast() {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_with_backend(&args, b, &mut stdin, &mut out, &mut err);
-        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
     };
 
-    let (c1, out1, _) = run_cli(&["gchat", "--data-dir", d, "--json", "models"], &mut backend);
+    let (c1, out1, _) = run_cli(
+        &["gchat", "--data-dir", d, "--json", "models"],
+        &mut backend,
+    );
     assert_eq!(c1, exit_code::OK);
     assert!(out1.contains("Pro"));
 
-    let (c2, out2, _) = run_cli(&["gchat", "--data-dir", d, "--json", "ask", "--model", "Pro", "q1"], &mut backend);
+    let (c2, out2, _) = run_cli(
+        &[
+            "gchat",
+            "--data-dir",
+            d,
+            "--json",
+            "ask",
+            "--model",
+            "Pro",
+            "q1",
+        ],
+        &mut backend,
+    );
     assert_eq!(c2, exit_code::OK);
     let v2: Value = serde_json::from_str(&out2).unwrap();
     let sid = v2["session_id"].as_str().unwrap();
     assert_eq!(v2["text"].as_str().unwrap(), "ans1");
     assert_eq!(
-        fs::metadata(dir.join("sessions.json")).unwrap().permissions().mode() & 0o777,
+        fs::metadata(dir.join("sessions.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
 
-    let (c3, _, _) = run_cli(&["gchat", "--data-dir", d, "ask", "--session", sid, "--model", "BadModel", "q2"], &mut backend);
+    let (c3, _, _) = run_cli(
+        &[
+            "gchat",
+            "--data-dir",
+            d,
+            "ask",
+            "--session",
+            sid,
+            "--model",
+            "BadModel",
+            "q2",
+        ],
+        &mut backend,
+    );
     assert_eq!(c3, exit_code::MODEL_UNAVAILABLE);
 
     let _ = fs::remove_dir_all(&dir);

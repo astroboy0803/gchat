@@ -37,7 +37,7 @@
 |---|---|
 | 封裝形式 | 內部 Rust 模組 `crate::cdp` |
 | 加入方式 | 於 `src/lib.rs` 匯出 |
-| 引用方式 | 建立 `PipeTransport::new(writer, reader)` 與 `CdpClient::new(transport)`，範例見 [examples.md](examples.md) |
+| 引用方式 | 真實 FD 建立 `FdPipeTransport`，多分頁透過 `SharedPipeTransport::fork` 取得獨立 handle，再建立 `CdpClient::new(transport)`，範例見 [examples.md](examples.md) |
 
 ## 公開介面
 
@@ -47,6 +47,8 @@
 |---|---|---|---|---|
 | `CdpTransport` | Trait | 抽象「送出一幀 JSON 字串／讀回一幀 JSON 字串」 | `CDP-01` | 無 |
 | `PipeTransport<W, R>` | 結構 | 以 `\0` 分隔讀寫任意 `Write`/`BufRead`（對應 FD 3/4） | `CDP-01` | NUL 幀讀寫 |
+| `FdPipeTransport` | 結構 | 真實 Unix FD 非阻塞讀寫與 poll deadline | `CDP-01` | NUL 幀讀寫 |
+| `SharedPipeTransport<T>` | 結構 | 多分頁共用 pipe，隔離 command id 與 target session 事件 | `CDP-02`、`CDP-03` | 共用 pipe 分派 |
 | `CdpClient<T>` | 結構 | 發送 CDP 指令、匹配 `id`、緩衝事件並回傳結果 | `CDP-02`、`CDP-03` | 事件緩衝與回應配對 |
 
 ## 行為規格
@@ -65,7 +67,7 @@
 
 行為規則：
 
-- `send_frame` 檢查字串不含 `\0` 且未超過單幀上限（預設 16 MiB，超過或含 `\0` 回傳 `CdpError::Protocol`），寫入位元組並附加單一 `\0` 後 `flush()`；底層讀寫一律受單調時鐘（`Instant`）deadline 與 `poll` 控制，避免管線阻塞死鎖。
+- `send_frame` 檢查字串不含 `\0` 且未超過單幀上限（預設 16 MiB，超過或含 `\0` 回傳 `CdpError::Protocol`），寫入位元組並附加單一 `\0` 後 `flush()`；真實 FD 讀寫一律受單調時鐘（`Instant`）deadline 與 `poll` 控制；記憶體 `PipeTransport` 僅用於離線重放，避免管線阻塞死鎖。
 - `recv_frame` 持續以 deadline 讀取至下一個 `\0`，剝除尾端 `\0` 並驗證 UTF-8；遇到 0 位元組 EOF 回傳 `CdpError::Closed`；若收到半幀（未見 `\0`）即 EOF，回傳 `CdpError::Protocol("truncated frame")`；超過單幀上限或 deadline 分別回傳 `CdpError::Protocol` / `CdpError::Timeout`。
 
 #### CDP-02：CDP 指令呼叫與事件緩衝
@@ -123,3 +125,11 @@
 | 要控制的條件 | 接點或替代介面 | 正式環境限制 |
 |---|---|---|
 | 真實 Chrome FD 3/4 管線 | `CdpTransport` trait 與 `PipeTransport<Cursor/Vec>` | 正式環境僅以真實 Chrome FD 3/4 注入 |
+
+### 真實 FD deadline
+
+真實 Chrome pipe 使用非阻塞 FD 與 libc::poll，讀寫共用單調時鐘 deadline；EINTR 重試仍遵守原 deadline。增量累積超過 max_frame_bytes 立即中止，不等待 NUL。
+
+### 共用 pipe 分派
+
+同一 Chrome 的多個 page client 共用一條 pipe：送出時配置全域唯一 command id，回覆還原呼叫端 id，事件依 target session 分派。跨 session 的回覆與事件須暫存，不得被其他 page 取走；事件佇列仍有上限，任何丟棄均納入 dropped_events。

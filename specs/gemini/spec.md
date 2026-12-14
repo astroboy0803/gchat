@@ -135,3 +135,9 @@
 |---|---|
 | 程式位置 | `src/gemini/mod.rs`（單元測試位於 `src/gemini/test.rs`） |
 | 執行平台與必要能力 | Rust 1.100+；依賴泛型 `CdpClient<T>` |
+
+### 就緒與完成判定的必要設計
+
+導向後以單調時鐘 deadline 輪詢，須 document.readyState 非 loading，且登入牆、風控提示或輸入框出現才安裝 helper。模型清單與切換以 async Promise 展開選單並等待項目，結束時關閉選單。附件先取得 DOM document，再查詢 input[type="file"] 的非零 nodeId，設定檔案後等待上傳指示消失且附件項目出現。
+
+僅接納目標 session 的 Network.requestWillBeSent 中 URL 含 StreamGenerate 或 batchexecute 的 requestId。每個相關 request 須 HTTP 2xx 且 loadingFinished；相關失敗、非 2xx 或事件遺失皆回報 UncertainResult。正文穩定時間使用 Instant，預設 1.5 秒；測試可設零。

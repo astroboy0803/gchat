@@ -51,6 +51,19 @@
 | `IdleTracker` | 結構 | 追蹤最後活躍時間並判斷是否達閒置關閉條件 | `DM-03` | 無 |
 | `DaemonServer` / `DaemonClient` | 結構 | 本機 `0600` Unix Domain Socket 請求分派與關閉控制 | `DM-04` | 無 |
 
+## 資料契約
+
+Unix socket 每行一筆 JSON，`op` 使用 snake_case：
+
+| op | 額外欄位 | 業務結果 |
+|---|---|---|
+| `ping` | 無 | pong |
+| `shutdown` | 無 | shutting_down |
+| `models` | `chrome_bin: Option<PathBuf>`、`use_xvfb: bool` | `Vec<ModelInfo>` |
+| `ask` | 同 models，另含 `request: AskRequest` | `AskResponse` |
+
+業務資料型別依 [gemini](../gemini/spec.md)。回覆為 `{ok: bool, message: String}`；控制回覆的 message 為上表文字，業務回覆的 message 為序列化的 `Result<業務結果, GeminiError>`。CDP I/O 錯誤保留文字並轉為 Protocol，模型、限流、逾時與不確定錯誤保持分類。送出後 socket 失聯視為不確定，不自動重送，並保留已知 conversation_url。
+
 ## 行為規格
 
 ### 公開行為
@@ -92,3 +105,7 @@
 |---|---|
 | 程式位置 | `src/daemon/mod.rs`（單元測試位於 `src/daemon/test.rs`） |
 | 執行平台與必要能力 | Rust 1.100+；Unix Domain Socket（`std::os::unix::net`）與標準多執行緒同步原語 |
+
+### 業務請求與按需啟動
+
+DaemonRequest 提供 Models 與 Ask，包含 Chrome 路徑與 xvfb 選項，Ask 攜帶完整 AskRequest。CLI 以 Unix socket 連線；未啟動時由目前執行檔按需啟動背景程序。背景程序持有獨立的 daemon.lock，僅鎖持有者可建立／清理 socket。Models 與 Ask 都經 PacingGate；Ask 以 conversation_url 作為同一對話的協調鍵。閒置秒數由啟動參數指定，活躍或排隊中任務不得觸發閒置關閉；關閉時釋放持有的 Chrome 與 socket。

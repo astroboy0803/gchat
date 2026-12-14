@@ -93,3 +93,34 @@
 | CLI-T03 | `src/cli/test.rs`／`cli::test::ask_out_writes_file_without_dumping_text_to_stdout` | 單元 | 預設 | 假 `Backend` ＋暫存輸出檔 | `cli::run_with_backend` | 檔案含全文、stdout JSON 不含 `text` | 移除暫存目錄 |
 | CLI-T04 | `src/cli/test.rs`／`cli::test::maps_errors_to_stable_exit_codes` | 單元 | 預設 | 鎖檔＋各錯誤假 `Backend` | `cli::run_with_backend` | 結束碼 `3`/`4`/`5`/`6`/`7` 精準對應 | 移除暫存目錄 |
 | CLI-T05 | `src/cli/test.rs`／`cli::test::models_and_sessions_subcommands_output_cleanly` | 單元 | 預設 | 假 `Backend` ＋暫存 `sessions.json` | `cli::run_with_backend` | 結束碼 `0`、輸出精簡、移除成功 | 移除暫存目錄 |
+
+### CLI-T08：拒絕懸空輸出連結
+
+Given 暫存目錄中指向 data-dir 尚不存在檔案的 symlink，When 執行 ask --out，Then 回傳 2、backend 未被呼叫且目標不存在。
+
+單元／預設：`src/cli/test.rs`／`rejects_dangling_output_symlink`；使用暫存目錄，完成後移除。
+
+### CLI-T09：target attach
+
+Given 合成 CDP 有 page 或沒有 page，When 建立頁面連線，Then 分別 attach 既有 page 或建立 about:blank 後 attach，且 flatten=true、回傳 sessionId。
+單元／預設：`src/cli/test.rs`／`attaches_existing_or_created_page`；記憶體 pipe，無需清理。
+
+### CLI-T10：合成 Chrome 與 Daemon 完整往返
+
+Given 暫存 shell 啟動器與 Rust 合成 CDP 子程序只回覆 CDP JSON、短命 Daemon 與隔離 data-dir，When ChromeBackend 查詢模型、指定 Pro 送出並再次查詢，Then 取得完整答案、實測 Pro、browser 重用且閒置後移除 socket、釋放鎖；兩個分頁須在各自送出後才能完成，並刻意共用 requestId 驗證並行不混線。
+單元／預設：`src/cli/test.rs`／`synthetic_chrome_daemon_round_trip_and_idle_cleanup`（子程序由同檔 `synthetic_pipe_peer` 支援）；不啟動 Chrome、不連網，完成後移除合成程式與暫存目錄。
+
+### CLI-T11：Daemon 入口與失敗不重送
+
+Given 合成資料目錄、鎖衝突與錯誤 socket 回覆，When 執行內部 Daemon 入口、解碼 CDP 錯誤、連線不支援的背景啟動程序，Then 參數錯誤為 2、正常閒置退出為 0、鎖衝突為 1、錯誤保留且啟動等待有期限，不送出業務。
+單元／預設：`src/cli/test.rs`／`daemon_entrypoint_and_wire_failures_are_explicit`；合成 Unix socket 與目前測試執行檔，完成後移除目錄。
+
+### CLI-T12：輸入、Profile 與保存失敗邊界
+
+Given 合成登入程序、Profile 鎖、資料鎖或損壞 stdin，When 執行 CLI，Then 鎖衝突及輸入錯誤不送出；已送出後保存鎖衝突須回報 submitted=true 且不產生 sessions.json。Given CDP 缺少 targetId／sessionId，When attach，Then 明確回報 Protocol。
+單元／預設：`src/cli/test.rs`／`frontend_failure_boundaries_preserve_input_and_profile`、`attach_rejects_missing_target_or_session_identifiers`、`coordinated_save_lock_failure_reports_submitted`；暫存目錄、/usr/bin/true 與合成輸入，完成後移除。
+
+### CLI-T13：送出後 Daemon 斷線
+
+Given 合成 socket 回覆 ping 後僅接收一次 Ask 並斷線，When ChromeBackend.ask，Then 回 UncertainResult、禁止重送；若 socket 路徑為目錄而無法建立 server，須明確失敗。
+單元／預設：`src/cli/test.rs`／`daemon_disconnect_after_request_is_uncertain_without_retry`；合成 Unix socket，完成後移除。

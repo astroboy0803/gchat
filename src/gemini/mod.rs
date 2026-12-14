@@ -1,10 +1,11 @@
 use crate::cdp::{CdpClient, CdpError, CdpTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_GEMINI_URL: &str = "https://gemini.google.com/app";
 const CDP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,7 +32,25 @@ pub const GEMINI_BOOTSTRAP_JS: &str = r#"(() => {
     const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"], button[aria-label*="model" i], [data-test-id="model-selector"]');
     return textOf(btn) || 'default';
   };
-  window.__gchatListModels = () => {
+  const menuButton = () => document.querySelector('button[data-test-id="bard-mode-menu-button"], button[aria-label*="model" i], [data-test-id="model-selector"]');
+  const menuItems = () => Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
+  const openMenu = async () => {
+    const button = menuButton();
+    if (!button) throw new Error('model selector missing');
+    if (button.getAttribute('aria-expanded') !== 'true') button.click();
+    const deadline = performance.now() + 5000;
+    while (!menuItems().length && performance.now() < deadline) await new Promise(r => setTimeout(r, 50));
+    if (!menuItems().length) throw new Error('model menu timeout');
+  };
+  const closeMenu = () => {
+    const panel = document.querySelector('[role="menu"], [role="listbox"]');
+    (panel || document).dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true}));
+    const button = menuButton();
+    if (button && button.getAttribute('aria-expanded') === 'true') button.click();
+  };
+  window.__gchatListModels = async () => {
+    try {
+    await openMenu();
     const active = window.__gchatActiveModel();
     const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
     return items.map((el) => {
@@ -40,14 +59,19 @@ pub const GEMINI_BOOTSTRAP_JS: &str = r#"(() => {
       const selected = el.getAttribute('aria-selected') === 'true' || name.toLowerCase() === active.toLowerCase();
       return { name, selected, available: !disabled };
     }).filter((m) => m.name.length > 0);
+    } finally { closeMenu(); }
   };
-  window.__gchatSelectModel = (target) => {
+  window.__gchatSelectModel = async (target) => {
+    try {
+    await openMenu();
     const norm = String(target || '').trim().toLowerCase();
     const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
     const hit = items.find((el) => textOf(el).split('\n')[0].trim().toLowerCase() === norm);
     if (!hit) return false;
     hit.click();
+    await new Promise(r => setTimeout(r, 100));
     return true;
+    } finally { closeMenu(); }
   };
   window.__gchatBaseline = () => {
     const nodes = document.querySelectorAll('model-response, [data-response-id], .response-container');
@@ -91,7 +115,7 @@ pub struct ModelInfo {
     pub available: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskRequest {
     pub conversation_url: Option<String>,
     pub model: Option<String>,
@@ -107,7 +131,7 @@ pub struct AskResponse {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum GeminiError {
     AuthRequired(String),
     RateLimited(String),
@@ -127,6 +151,7 @@ pub enum GeminiError {
         reason: String,
         conversation_url: String,
     },
+    #[serde(skip)]
     Cdp(CdpError),
     Protocol(String),
 }
@@ -180,6 +205,7 @@ pub struct PollConfig {
     pub max_polls: usize,
     pub poll_interval: Duration,
     pub required_stable_polls: usize,
+    pub stable_duration: Duration,
 }
 
 impl Default for PollConfig {
@@ -188,6 +214,7 @@ impl Default for PollConfig {
             max_polls: 120,
             poll_interval: Duration::from_millis(750),
             required_stable_polls: 2,
+            stable_duration: Duration::from_millis(1500),
         }
     }
 }
@@ -207,6 +234,10 @@ impl<T: CdpTransport> GeminiPage<T> {
         }
     }
 
+    pub fn into_client(self) -> CdpClient<T> {
+        self.cdp
+    }
+
     pub fn with_poll_config(mut self, poll: PollConfig) -> Self {
         self.poll = poll;
         self
@@ -218,12 +249,20 @@ impl<T: CdpTransport> GeminiPage<T> {
     }
 
     fn eval_json(&mut self, expr: &str) -> Result<Value, GeminiError> {
+        self.eval_json_with_timeout(expr, CDP_TIMEOUT)
+    }
+
+    fn eval_json_with_timeout(
+        &mut self,
+        expr: &str,
+        timeout: Duration,
+    ) -> Result<Value, GeminiError> {
         let sid = self.session_id.as_deref();
         let res = self.cdp.call(
             "Runtime.evaluate",
             json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }),
             sid,
-            CDP_TIMEOUT,
+            timeout,
         )?;
         res.pointer("/result/value")
             .cloned()
@@ -243,6 +282,22 @@ impl<T: CdpTransport> GeminiPage<T> {
         )?;
         self.cdp
             .call("Page.navigate", json!({ "url": url }), sid, CDP_TIMEOUT)?;
+        let deadline = Instant::now() + CDP_TIMEOUT;
+        loop {
+            let ready = self.eval_json_with_timeout(
+                READY_JS,
+                deadline.saturating_duration_since(Instant::now()),
+            );
+            if matches!(ready, Ok(Value::Bool(true))) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(GeminiError::Protocol(
+                    "page readiness deadline exceeded".into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
         let _ = self.eval_json(GEMINI_BOOTSTRAP_JS)?;
         self.check_page_health()
     }
@@ -372,17 +427,35 @@ impl<T: CdpTransport> GeminiPage<T> {
 
         if !req.files.is_empty() {
             let sid = self.session_id.as_deref();
-            let paths: Vec<String> = req
-                .files
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
-            self.cdp.call(
-                "DOM.setFileInputFiles",
-                json!({ "files": paths }),
+            let paths: Vec<String> = req.files.iter().map(|p| p.display().to_string()).collect();
+            let doc = self
+                .cdp
+                .call("DOM.getDocument", json!({}), sid, CDP_TIMEOUT)?;
+            let root = doc
+                .pointer("/root/nodeId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| GeminiError::Protocol("missing document nodeId".into()))?;
+            let node = self.cdp.call(
+                "DOM.querySelector",
+                json!({"nodeId":root,"selector":"input[type=\"file\"]"}),
                 sid,
                 CDP_TIMEOUT,
             )?;
+            let node_id = node
+                .get("nodeId")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| GeminiError::Protocol("file input missing".into()))?;
+            self.cdp.call(
+                "DOM.setFileInputFiles",
+                json!({ "nodeId": node_id, "files": paths }),
+                sid,
+                CDP_TIMEOUT,
+            )?;
+            let ready = self.eval_json(ATTACHMENTS_READY_JS)?;
+            if ready.as_bool() != Some(true) {
+                return Err(GeminiError::Protocol("attachments not ready".into()));
+            }
             if let Some(ref target) = expected_model {
                 let recheck = self.read_active_model()?;
                 if !recheck.eq_ignore_ascii_case(target) {
@@ -400,10 +473,7 @@ impl<T: CdpTransport> GeminiPage<T> {
 
         let _ = self.cdp.drain_events();
         let baseline = self.eval_json(BASELINE_JS)?;
-        let prev_count = baseline
-            .get("count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let prev_count = baseline.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
 
         let submit_expr = format!(
             "window.__gchatSubmit({})",
@@ -416,8 +486,8 @@ impl<T: CdpTransport> GeminiPage<T> {
 
         let mut last_text = String::new();
         let mut stable_polls = 0usize;
-        let mut net_finished = false;
-        let mut net_failed = false;
+        let mut requests: HashMap<String, (bool, bool)> = HashMap::new();
+        let mut stable_since = Instant::now();
         let mut latest_url = target_url.to_string();
 
         for _ in 0..self.poll.max_polls {
@@ -426,15 +496,56 @@ impl<T: CdpTransport> GeminiPage<T> {
             }
             self.check_page_health()?;
 
+            let snap = self.eval_json(POLL_REPLY_JS)?;
+            if self.cdp.dropped_events() > 0 {
+                return Err(GeminiError::UncertainResult {
+                    reason: "CDP events dropped".into(),
+                    conversation_url: latest_url,
+                });
+            }
             for ev in self.cdp.drain_events() {
-                if ev.method == "Network.loadingFinished" {
-                    net_finished = true;
-                } else if ev.method == "Network.loadingFailed" {
-                    net_failed = true;
+                if ev.session_id != self.session_id {
+                    continue;
+                }
+                let Some(id) = ev.params.get("requestId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if ev.method == "Network.requestWillBeSent" {
+                    let url = ev
+                        .params
+                        .pointer("/request/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if url.contains("StreamGenerate") || url.contains("batchexecute") {
+                        requests.insert(id.to_string(), (false, false));
+                    }
+                } else if let Some(state) = requests.get_mut(id) {
+                    match ev.method.as_str() {
+                        "Network.responseReceived" => {
+                            let status = ev
+                                .params
+                                .pointer("/response/status")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
+                            if !(200.0..300.0).contains(&status) {
+                                return Err(GeminiError::UncertainResult {
+                                    reason: "generation HTTP status not 2xx".into(),
+                                    conversation_url: latest_url,
+                                });
+                            }
+                            state.0 = true;
+                        }
+                        "Network.loadingFinished" => state.1 = true,
+                        "Network.loadingFailed" => {
+                            return Err(GeminiError::UncertainResult {
+                                reason: "generation loadingFailed".into(),
+                                conversation_url: latest_url,
+                            })
+                        }
+                        _ => {}
+                    }
                 }
             }
-
-            let snap = self.eval_json(POLL_REPLY_JS)?;
             let count = snap.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
             let generating = snap
                 .get("generating")
@@ -457,14 +568,13 @@ impl<T: CdpTransport> GeminiPage<T> {
                 } else {
                     last_text = text;
                     stable_polls = 1;
+                    stable_since = Instant::now();
                 }
-                if stable_polls >= self.poll.required_stable_polls && net_finished {
-                    if net_failed {
-                        return Err(GeminiError::UncertainResult {
-                            reason: "network loadingFailed observed alongside DOM completion".into(),
-                            conversation_url: latest_url,
-                        });
-                    }
+                if stable_polls >= self.poll.required_stable_polls
+                    && stable_since.elapsed() >= self.poll.stable_duration
+                    && !requests.is_empty()
+                    && requests.values().all(|s| s.0 && s.1)
+                {
                     let post_model = self.read_active_model()?;
                     if let Some(ref target) = expected_model.take() {
                         if !post_model.eq_ignore_ascii_case(target) {
@@ -493,6 +603,7 @@ impl<T: CdpTransport> GeminiPage<T> {
             } else {
                 last_text = text;
                 stable_polls = 0;
+                stable_since = Instant::now();
             }
         }
 
@@ -502,6 +613,16 @@ impl<T: CdpTransport> GeminiPage<T> {
         })
     }
 }
+
+const READY_JS: &str = r#"document.readyState !== 'loading' && Boolean(document.querySelector('[role="textbox"], textarea, a[href*="accounts.google.com/ServiceLogin"], iframe[src*="recaptcha"]') || location.hostname === 'accounts.google.com' || /reached your limit|too many requests|unusual traffic/i.test(document.body?.innerText || ''))"#;
+const ATTACHMENTS_READY_JS: &str = r#"(async () => {
+ const deadline = performance.now() + 30000;
+ while (performance.now() < deadline) {
+  if (!document.querySelector('[role="progressbar"], .upload-progress') && document.querySelector('[data-test-id*="attachment"], .attachment-container, .file-preview')) return true;
+  await new Promise(r => setTimeout(r, 100));
+ }
+ return false;
+})()"#;
 
 const HEALTH_CHECK_JS: &str = "window.__gchatHealthCheck()";
 const LIST_MODELS_JS: &str = "window.__gchatListModels()";

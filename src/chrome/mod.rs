@@ -1,4 +1,4 @@
-use crate::cdp::PipeTransport;
+use crate::cdp::FdPipeTransport;
 use crate::tools::atomic_file::{ensure_private_dir, write_private_file};
 use std::fmt;
 use std::fs::File;
@@ -112,7 +112,8 @@ pub fn prepare_profile_dir(profile_dir: &Path) -> Result<(), ChromeError> {
     let default_dir = profile_dir.join("Default");
     let prefs_path = default_dir.join("Preferences");
     if !prefs_path.exists() {
-        let prefs = br#"{"credentials_enable_service":false,"profile":{"password_manager_enabled":false}}"#;
+        let prefs =
+            br#"{"credentials_enable_service":false,"profile":{"password_manager_enabled":false}}"#;
         write_private_file(&prefs_path, prefs).map_err(ChromeError::Io)?;
     }
     Ok(())
@@ -201,7 +202,7 @@ impl ChromeProcess {
     pub fn spawn_pipe_command(
         program: &Path,
         args: &[String],
-    ) -> Result<(Self, PipeTransport<File, BufReader<File>>), ChromeError> {
+    ) -> Result<(Self, FdPipeTransport), ChromeError> {
         let (in_read, in_write) = create_pipe().map_err(ChromeError::Io)?;
         let (out_read, out_write) = create_pipe().map_err(ChromeError::Io)?;
 
@@ -243,7 +244,8 @@ impl ChromeProcess {
                 pgid,
                 shut_down: false,
             },
-            PipeTransport::new(writer, reader),
+            FdPipeTransport::new(writer.into(), reader.into_inner().into())
+                .map_err(ChromeError::Io)?,
         ))
     }
 
@@ -323,16 +325,22 @@ pub fn plan_fd_remap(in_read: RawFd, out_write: RawFd) -> Vec<FdMoveStep> {
 }
 
 unsafe fn remap_child_fds(mut r: RawFd, mut w: RawFd) -> io::Result<()> {
-    if libc::setpgid(0, 0) != 0 { return Err(io::Error::last_os_error()); }
+    if libc::setpgid(0, 0) != 0 {
+        return Err(io::Error::last_os_error());
+    }
     for fd in [&mut r, &mut w] {
         if *fd == 3 || *fd == 4 {
             let m = libc::fcntl(*fd, libc::F_DUPFD, 5);
-            if m < 0 { return Err(io::Error::last_os_error()); }
+            if m < 0 {
+                return Err(io::Error::last_os_error());
+            }
             libc::close(*fd);
             *fd = m;
         }
     }
-    if libc::dup2(r, 3) < 0 || libc::dup2(w, 4) < 0 { return Err(io::Error::last_os_error()); }
+    if libc::dup2(r, 3) < 0 || libc::dup2(w, 4) < 0 {
+        return Err(io::Error::last_os_error());
+    }
     libc::fcntl(3, libc::F_SETFD, 0);
     libc::fcntl(4, libc::F_SETFD, 0);
     libc::close(r);

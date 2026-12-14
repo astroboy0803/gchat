@@ -1,7 +1,10 @@
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io::{self, BufRead, Write};
+use std::fs::File;
+use std::io::{self, BufRead, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -38,7 +41,13 @@ impl fmt::Display for CdpError {
 impl std::error::Error for CdpError {}
 
 pub trait CdpTransport {
+    fn dropped_events(&self) -> u64 {
+        0
+    }
     fn send_frame(&mut self, json: &str) -> Result<(), CdpError>;
+    fn send_frame_until(&mut self, json: &str, _deadline: Instant) -> Result<(), CdpError> {
+        self.send_frame(json)
+    }
     fn recv_frame(&mut self, deadline: Instant) -> Result<String, CdpError>;
 }
 
@@ -77,7 +86,9 @@ impl<W: Write, R: BufRead> CdpTransport for PipeTransport<W, R> {
         if json.len() > self.max_frame_bytes {
             return Err(CdpError::Protocol("outgoing frame exceeds limit".into()));
         }
-        self.writer.write_all(json.as_bytes()).map_err(CdpError::Io)?;
+        self.writer
+            .write_all(json.as_bytes())
+            .map_err(CdpError::Io)?;
         self.writer.write_all(&[0]).map_err(CdpError::Io)?;
         self.writer.flush().map_err(CdpError::Io)?;
         Ok(())
@@ -88,7 +99,12 @@ impl<W: Write, R: BufRead> CdpTransport for PipeTransport<W, R> {
             return Err(CdpError::Timeout);
         }
         let mut buf = Vec::new();
-        let n = self.reader.read_until(0, &mut buf).map_err(CdpError::Io)?;
+        let n = self
+            .reader
+            .by_ref()
+            .take((self.max_frame_bytes + 2) as u64)
+            .read_until(0, &mut buf)
+            .map_err(CdpError::Io)?;
         if n == 0 {
             return Err(CdpError::Closed);
         }
@@ -96,10 +112,257 @@ impl<W: Write, R: BufRead> CdpTransport for PipeTransport<W, R> {
             return Err(CdpError::Protocol("incoming frame exceeds limit".into()));
         }
         if buf.last() != Some(&0) {
-            return Err(CdpError::Protocol("truncated frame before NUL delimiter".into()));
+            return Err(CdpError::Protocol(
+                "truncated frame before NUL delimiter".into(),
+            ));
         }
         buf.pop();
         String::from_utf8(buf).map_err(|e| CdpError::Protocol(format!("invalid utf-8 frame: {e}")))
+    }
+}
+
+/// 真實 Chrome FD 使用非阻塞 I/O；poll 及重試共用同一 deadline。
+pub struct FdPipeTransport {
+    writer: File,
+    reader: File,
+    max_frame_bytes: usize,
+}
+
+impl FdPipeTransport {
+    pub fn new(writer: OwnedFd, reader: OwnedFd) -> io::Result<Self> {
+        for fd in [&writer, &reader] {
+            let raw = fd.as_raw_fd();
+            // 保留既有 flags，僅加入非阻塞。
+            if unsafe {
+                libc::fcntl(
+                    raw,
+                    libc::F_SETFL,
+                    libc::fcntl(raw, libc::F_GETFL) | libc::O_NONBLOCK,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            writer: writer.into(),
+            reader: reader.into(),
+            max_frame_bytes: MAX_FRAME_BYTES,
+        })
+    }
+
+    pub fn with_max_frame_bytes(mut self, max: usize) -> Self {
+        self.max_frame_bytes = max;
+        self
+    }
+
+    fn wait(fd: i32, events: i16, deadline: Instant) -> Result<(), CdpError> {
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(CdpError::Timeout)?;
+            let ms = remaining
+                .as_millis()
+                .saturating_add(1)
+                .min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            };
+            let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if n > 0 {
+                return Ok(());
+            }
+            if n == 0 {
+                return Err(CdpError::Timeout);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(CdpError::Io(err));
+            }
+        }
+    }
+}
+
+impl CdpTransport for FdPipeTransport {
+    fn send_frame(&mut self, json: &str) -> Result<(), CdpError> {
+        self.send_frame_until(json, Instant::now() + Duration::from_secs(30))
+    }
+
+    fn send_frame_until(&mut self, json: &str, deadline: Instant) -> Result<(), CdpError> {
+        if json.len() > self.max_frame_bytes || json.as_bytes().contains(&0) {
+            return Err(CdpError::Protocol("invalid outgoing frame".into()));
+        }
+        let frame = [json.as_bytes(), &[0]].concat();
+        let mut offset = 0;
+        while offset < frame.len() {
+            Self::wait(self.writer.as_raw_fd(), libc::POLLOUT, deadline)?;
+            match self.writer.write(&frame[offset..]) {
+                Ok(0) => return Err(CdpError::Closed),
+                Ok(n) => offset += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(e) => return Err(CdpError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn recv_frame(&mut self, deadline: Instant) -> Result<String, CdpError> {
+        let mut frame = Vec::new();
+        loop {
+            Self::wait(self.reader.as_raw_fd(), libc::POLLIN, deadline)?;
+            let mut byte = [0];
+            match self.reader.read(&mut byte) {
+                Ok(0) if frame.is_empty() => return Err(CdpError::Closed),
+                Ok(0) => {
+                    return Err(CdpError::Protocol(
+                        "truncated frame before NUL delimiter".into(),
+                    ))
+                }
+                Ok(_) if byte[0] == 0 => {
+                    return String::from_utf8(frame).map_err(|e| CdpError::Protocol(e.to_string()))
+                }
+                Ok(_) => {
+                    frame.push(byte[0]);
+                    if frame.len() > self.max_frame_bytes {
+                        return Err(CdpError::Protocol("incoming frame exceeds limit".into()));
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(e) => return Err(CdpError::Io(e)),
+            }
+        }
+    }
+}
+
+struct PipeHub<T> {
+    transport: T,
+    next_id: u64,
+    responses: HashMap<u64, Value>,
+    events: HashMap<Option<String>, VecDeque<Value>>,
+    dropped: u64,
+}
+
+/// 每個分頁持有獨立 handle；只在單次 pipe I/O 期間持鎖。
+pub struct SharedPipeTransport<T> {
+    hub: Arc<Mutex<PipeHub<T>>>,
+    session: Option<String>,
+    pending: Option<(u64, Value)>,
+}
+
+impl<T: CdpTransport> SharedPipeTransport<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            hub: Arc::new(Mutex::new(PipeHub {
+                transport,
+                next_id: 1,
+                responses: HashMap::new(),
+                events: HashMap::new(),
+                dropped: 0,
+            })),
+            session: None,
+            pending: None,
+        }
+    }
+    pub fn fork(&self) -> Self {
+        Self {
+            hub: self.hub.clone(),
+            session: None,
+            pending: None,
+        }
+    }
+    fn lock_until(
+        hub_ref: &Arc<Mutex<PipeHub<T>>>,
+        deadline: Instant,
+    ) -> Result<std::sync::MutexGuard<'_, PipeHub<T>>, CdpError> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(CdpError::Timeout);
+            }
+            match hub_ref.try_lock() {
+                Ok(hub) => return Ok(hub),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(_) => return Err(CdpError::Protocol("pipe lock poisoned".into())),
+            }
+        }
+    }
+}
+
+impl<T> Drop for SharedPipeTransport<T> {
+    fn drop(&mut self) {
+        if self.session.is_some() {
+            self.hub.lock().unwrap().events.remove(&self.session);
+        }
+    }
+}
+
+impl<T: CdpTransport> CdpTransport for SharedPipeTransport<T> {
+    fn dropped_events(&self) -> u64 {
+        self.hub.lock().unwrap().dropped
+    }
+    fn send_frame(&mut self, frame: &str) -> Result<(), CdpError> {
+        self.send_frame_until(frame, Instant::now() + Duration::from_secs(30))
+    }
+    fn send_frame_until(&mut self, frame: &str, deadline: Instant) -> Result<(), CdpError> {
+        let mut request: Value =
+            serde_json::from_str(frame).map_err(|e| CdpError::Protocol(e.to_string()))?;
+        let mut hub = Self::lock_until(&self.hub, deadline)?;
+        let wire_id = hub.next_id;
+        hub.next_id += 1;
+        self.pending = Some((wire_id, request["id"].clone()));
+        self.session = request["sessionId"].as_str().map(str::to_owned);
+        request["id"] = json!(wire_id);
+        hub.transport
+            .send_frame_until(&request.to_string(), deadline)
+    }
+    fn recv_frame(&mut self, deadline: Instant) -> Result<String, CdpError> {
+        let (wire_id, local_id) = self
+            .pending
+            .clone()
+            .ok_or_else(|| CdpError::Protocol("no pending command".into()))?;
+        let mut hub = Self::lock_until(&self.hub, deadline)?;
+        loop {
+            if let Some(event) = hub
+                .events
+                .get_mut(&self.session)
+                .and_then(VecDeque::pop_front)
+            {
+                return Ok(event.to_string());
+            }
+            if let Some(mut response) = hub.responses.remove(&wire_id) {
+                response["id"] = local_id;
+                self.pending = None;
+                return Ok(response.to_string());
+            }
+            let raw = hub.transport.recv_frame(deadline)?;
+            let message: Value =
+                serde_json::from_str(&raw).map_err(|e| CdpError::Protocol(e.to_string()))?;
+            if let Some(id) = message["id"].as_u64() {
+                hub.responses.insert(id, message);
+            } else if message["method"].is_string() {
+                let session = message["sessionId"].as_str().map(str::to_owned);
+                let queue = hub.events.entry(session).or_default();
+                let lost = queue.len() >= MAX_EVENT_QUEUE;
+                if lost {
+                    queue.pop_front();
+                }
+                queue.push_back(message);
+                if lost {
+                    hub.dropped += 1;
+                }
+            }
+        }
     }
 }
 
@@ -128,7 +391,7 @@ impl<T: CdpTransport> CdpClient<T> {
     }
 
     pub fn dropped_events(&self) -> u64 {
-        self.dropped_events
+        self.dropped_events + self.transport.dropped_events()
     }
 
     pub fn call(
@@ -150,9 +413,8 @@ impl<T: CdpTransport> CdpClient<T> {
         }
         let frame = serde_json::to_string(&req)
             .map_err(|e| CdpError::Protocol(format!("failed to serialize request: {e}")))?;
-        self.transport.send_frame(&frame)?;
-
         let deadline = Instant::now() + timeout;
+        self.transport.send_frame_until(&frame, deadline)?;
         loop {
             if Instant::now() > deadline {
                 return Err(CdpError::Timeout);

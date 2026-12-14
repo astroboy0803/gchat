@@ -93,3 +93,18 @@
 | GM-T03 | `src/gemini/test.rs`／`gemini::test::strict_model_switch_never_silently_downgrades` | 單元 | 預設 | 假 `CdpTransport` 5 情境 | `ask` | 僅驗證成功者送出，其餘 fail-fast | 無 |
 | GM-T04 | `src/gemini/test.rs`／`gemini::test::ask_waits_for_dom_and_network_completion` | 單元 | 預設 | 假 `CdpTransport` ＋暫存附件 | `ask` | 雙重確認後回傳完整正文與 URL | 移除暫存附件 |
 | GM-T05 | `src/gemini/test.rs`／`gemini::test::ask_timeout_does_not_resend_prompt` | 單元 | 預設 | 假 `CdpTransport` | `ask` | 回 `Timeout` 且僅送出一次 | 無 |
+
+### GM-T06：排除無關網路完成
+
+Given DOM 已完成但僅收到無關 requestId 的 loadingFinished，When ask 輪詢結束，Then 回 Timeout 不誤報成功。
+單元／預設：`src/gemini/test.rs`／`unrelated_network_completion_is_not_success`，記憶體合成 CDP，無需清理。
+
+### GM-T07：HTTP 失敗、事件遺失與時間窗
+
+Given 已辨識的 batchexecute／StreamGenerate，When HTTP 503、事件佇列溢位或兩次相同文字取樣尚未滿 stable_duration，Then 分別回 UncertainResult（HTTP／dropped）或 Timeout。
+單元／預設：`src/gemini/test.rs`／`relevant_http_failure_or_dropped_events_are_uncertain`、`stable_window_requires_elapsed_monotonic_time`；合成 CDP，不需清理。
+
+### GM-T08：頁面與附件就緒
+
+Given 導向後第一次尚未就緒、第二次就緒，When list_models，Then 等待後才安裝 bootstrap 並讀取模型。Given 附件節點不存在或上傳未就緒，When ask，Then 在送出前中止。
+單元／預設：`src/gemini/test.rs`／`waits_for_page_ready_before_bootstrap`、`attachments_require_real_node_and_readiness`；合成 CDP，不需清理。

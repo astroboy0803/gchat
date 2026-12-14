@@ -15,6 +15,6 @@ whole_file = true
 
 [[exclusions]]
 path = "src/chrome/mod.rs"
-reason = "remap_child_fds（L325-L341）僅於 fork 後 pre_exec 內執行，隨即 execve 替換子行程映像，LLVM 技術上無法於子行程輸出 profraw"
+reason = "remap_child_fds 僅於 fork 後 pre_exec 內執行，隨即 execve 替換子行程映像，LLVM 技術上無法於子行程輸出 profraw"
 whole_file = false
 excluded_lines = 16

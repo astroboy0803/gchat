@@ -52,3 +52,5 @@
 |---|---|---|---|---|---|---|---|
 | WF-T01 | `tests/e2e_offline.rs`／`offline_multi_turn_model_switch_and_fail_fast` | 整合 | 預設 | 暫存目錄＋假 `CdpTransport` | `cli` 完整管線 | 多輪成功、mode `0600`、錯誤模型回傳 `6` | 移除暫存目錄 |
 | WF-T02 | `tests/e2e_real_chrome.rs`／`real_chrome_multi_turn_and_model_switch` | 整合 | 顯式 | 真實 Chrome ＋獨立測試 Profile（環境變數指定） | 真實 `gchat` 流程 | 多輪成功、模型切換確認、無殘留程序 | 不刪除測試 Profile，僅清理暫存檔 |
+
+WF-T02 的實際呼叫透過獨立 gchat binary 驗證跨程序 Daemon 接線：models JSON 須至少有兩個可用且名稱非空的模型；ask --once 不建立 session；ask --model 建立 session；ask --session 保留 URL、session ID 與合成記憶標記；同 session 中途換至第二個模型後再次核對模型、URL、session ID 與標記。不存下原始對話。測試結束保留隔離 Profile 與 session，Daemon 依 idle_secs 自動關閉；含節流及生成約需數分鐘。
