@@ -26,9 +26,9 @@ impl CmdRunner for FakeRunner {
     fn run_cmd(
         &mut self,
         _program: &Path,
-        _args: &[String],
+        args: &[String],
         _cwd: &Path,
-        _envs: &[(&str, String)],
+        envs: &[(&str, String)],
     ) -> Result<CmdOutput, String> {
         let idx = self.calls;
         self.calls += 1;
@@ -38,6 +38,28 @@ impl CmdRunner for FakeRunner {
                 stdout: vec![],
                 stderr: b"boom".to_vec(),
             });
+        }
+        if idx <= 2 {
+            let profile = envs
+                .iter()
+                .find(|(key, _)| *key == "LLVM_PROFILE_FILE")
+                .expect("build and tests must set LLVM_PROFILE_FILE");
+            let path = Path::new(&profile.1);
+            assert!(path.is_absolute());
+            let expected = fs::canonicalize(&self.work_dir).unwrap().join(if idx == 0 {
+                "build-profraw"
+            } else {
+                "profraw"
+            });
+            assert_eq!(path.parent().unwrap(), expected);
+            assert!(expected.is_dir());
+            if idx == 0 {
+                fs::write(expected.join("build.profraw"), b"build").unwrap();
+            }
+        }
+        if idx == 3 {
+            assert!(args.iter().any(|arg| arg.ends_with("profraw/a.profraw")));
+            assert!(!args.iter().any(|arg| arg.contains("build-profraw")));
         }
         if idx == 0 {
             let line = concat!(
@@ -103,7 +125,10 @@ fn extracts_unique_test_executables_from_cargo_json() {
         "not-json\n"
     );
     let bins = collect_test_binaries(lines);
-    assert_eq!(bins, vec![PathBuf::from("/t/lib-1"), PathBuf::from("/t/e2e-2")]);
+    assert_eq!(
+        bins,
+        vec![PathBuf::from("/t/lib-1"), PathBuf::from("/t/e2e-2")]
+    );
 }
 
 #[test]
@@ -138,8 +163,44 @@ fn executes_full_coverage_pipeline_and_handles_stage_failures() {
     // Exercise RealRunner with a harmless `/bin/echo`
     let mut real = RealRunner;
     let echo_out = real
-        .run_cmd(Path::new("/bin/echo"), &["ok".into()], &root, &[("K", "V".into())])
+        .run_cmd(
+            Path::new("/bin/echo"),
+            &["ok".into()],
+            &root,
+            &[("K", "V".into())],
+        )
         .unwrap();
     assert!(echo_out.success);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn profiles_use_absolute_separate_build_and_test_directories() {
+    let root = temp_dir("profiles");
+    let cwd = std::env::current_dir().unwrap();
+    // 相對於目前程序，而非 args.repo；不得讓 cargo cwd 改變輸出位置。
+    let relative = PathBuf::from("..")
+        .join(cwd.file_name().unwrap())
+        .join(format!(
+            ".coverage-test-{}-{}",
+            std::process::id(),
+            CR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+    let args = RunArgs {
+        repo: root.clone(),
+        work_dir: relative.clone(),
+        report: root.join("report.json"),
+        llvm_cov: "/fake/llvm-cov".into(),
+        llvm_profdata: "/fake/llvm-profdata".into(),
+    };
+    let mut runner = FakeRunner {
+        work_dir: relative.clone(),
+        fail_at: None,
+        calls: 0,
+    };
+    let result = execute_coverage_with_runner(&args, &mut runner);
+    fs::remove_dir_all(relative).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    result.unwrap();
+    assert_eq!(runner.calls, 5);
 }

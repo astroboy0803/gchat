@@ -121,10 +121,14 @@ pub fn execute_coverage_with_runner<R: CmdRunner>(
     runner: &mut R,
 ) -> Result<(), String> {
     fs::create_dir_all(&args.work_dir).map_err(|e| e.to_string())?;
-    let prof_dir = args.work_dir.join("profraw");
+    let work_dir = fs::canonicalize(&args.work_dir).map_err(|e| e.to_string())?;
+    let build_prof_dir = work_dir.join("build-profraw");
+    fs::create_dir_all(&build_prof_dir).map_err(|e| e.to_string())?;
+    let build_prof_pattern = build_prof_dir.join("build-%p-%m.profraw");
+    let prof_dir = work_dir.join("profraw");
     let _ = fs::remove_dir_all(&prof_dir);
     fs::create_dir_all(&prof_dir).map_err(|e| e.to_string())?;
-    let target_dir = args.work_dir.join("target");
+    let target_dir = work_dir.join("target");
     let prof_pattern = prof_dir.join("gchat-%p-%m.profraw");
 
     let build_args: Vec<String> = [
@@ -144,6 +148,10 @@ pub fn execute_coverage_with_runner<R: CmdRunner>(
         &[
             ("RUSTFLAGS", "-C instrument-coverage".into()),
             ("CARGO_TARGET_DIR", target_dir.display().to_string()),
+            (
+                "LLVM_PROFILE_FILE",
+                build_prof_pattern.display().to_string(),
+            ),
         ],
     )?;
     if !build_out.success {
@@ -176,7 +184,7 @@ pub fn execute_coverage_with_runner<R: CmdRunner>(
         return Err("no profraw files generated".into());
     }
 
-    let profdata = args.work_dir.join("merged.profdata");
+    let profdata = work_dir.join("merged.profdata");
     let mut merge_args = vec!["merge".to_string(), "-sparse".to_string()];
     for p in &profraws {
         merge_args.push(p.display().to_string());

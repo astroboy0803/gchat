@@ -22,3 +22,7 @@
 ## 實作設計
 
 - 程式位置：`src/bin/coverage-run.rs`（單元測試位於 `src/bin/coverage-run/test.rs`）。
+
+## Profile 輸出隔離
+
+建立 work-dir 後解析成絕對路徑。編譯階段預先建立 build-profraw，將其中的絕對 LLVM_PROFILE_FILE 樣式傳給 cargo test --no-run，避免 build script 的 profile 落在 repo。測試執行階段使用另一個 profraw 目錄的絕對樣式；merge 僅納入測試 profraw，排除 build-profraw。
