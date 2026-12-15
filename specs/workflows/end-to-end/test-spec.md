@@ -27,7 +27,7 @@
 
 對應規格：[chrome/spec.md](../../chrome/spec.md) `CH-04`、[gemini/spec.md](../../gemini/spec.md) `GM-01`–`GM-04`、[plan.md](../../../plans/gchat/plan.md#交付分期與階段順序) P3／P4
 
-測試目標：在真實 macOS 或 OCI Linux ARM64 環境以已登入的獨立測試 Profile 驗證 `models`、多輪 `ask`、中途切換模型與跨行程恢復。
+測試目標：在真實 macOS 或無頭 Linux ARM64 環境以已登入的獨立測試 Profile 驗證 `models`、多輪 `ask`、中途切換模型與跨行程恢復。
 
 #### Given
 - 已安裝 Google 官方原版 Chrome 且於獨立測試 `GCHAT_E2E_DATA_DIR` 完成人工 `gchat login`。
@@ -44,7 +44,7 @@
 
 | 測試名稱 | 需要的資源 | 成本 | 執行時機與授權 |
 |---|---|---|---|
-| `tests/e2e_real_chrome.rs`／`real_chrome_multi_turn_and_model_switch` | 本機或 OCI 原版 Chrome ＋已登入隔離測試 Profile | 消耗真實 Gemini 網頁額度、約 30–60 秒 | 僅於 P3／P4 經使用者明示授權後以 `cargo test --locked --test e2e_real_chrome real_chrome_multi_turn_and_model_switch -- --ignored --exact` 執行 |
+| `tests/e2e_real_chrome.rs`／`real_chrome_multi_turn_and_model_switch` | macOS 本機或無頭 Linux 原版 Chrome ＋已登入隔離測試 Profile | 消耗真實 Gemini 網頁額度、約 30–60 秒 | 僅於 P3／P4 經使用者明示授權後以 `cargo test --locked --test e2e_real_chrome real_chrome_multi_turn_and_model_switch -- --ignored --exact` 執行 |
 
 ### 案例追溯
 

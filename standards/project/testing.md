@@ -15,7 +15,7 @@
 
 - 建置與測試一律使用 `--locked`，依受版控的 `Cargo.lock` 執行，不在執行過程自動改動依賴版本。
 - **預設測試（`cargo test --locked`）**：完全離線，透過可注入的假 CDP 管線（Mock/Fake Pipe Transport）、暫存目錄與合成 DOM 回應執行；絕不啟動真實 Chrome、不讀寫真實使用者 Profile、不連網、不消耗額度。
-- **顯式測試（`#[ignore]`）**：啟動真實 Google Chrome、驗證真實 `gemini.google.com` DOM 選擇器、真實登入態跨日恢復與 OCI ARM64 實機測試，一律標示 `#[ignore]` 排除於預設執行之外；執行前須依對應 `test-spec.md` 條件取得使用者明示授權，並以 `cargo test --locked --test <目標名稱> <完整測試名稱> -- --ignored --exact` 執行。
+- **顯式測試（`#[ignore]`）**：啟動真實 Google Chrome、驗證真實 `gemini.google.com` DOM 選擇器、真實登入態跨日恢復與無頭 Linux ARM64 實機測試，一律標示 `#[ignore]` 排除於預設執行之外；執行前須依對應 `test-spec.md` 條件取得使用者明示授權，並以 `cargo test --locked --test <目標名稱> <完整測試名稱> -- --ignored --exact` 執行。
 - library 單元測試使用 `cargo test --locked --lib`，binary 單元測試使用 `cargo test --locked --bin <名稱>`；整合測試使用 `cargo test --locked --test <目標名稱>`。
 - 搬移、更名或拆分測試時，前後以 `cargo test --locked -- --list` 核對案例與目標，確認沒有遺漏或重複載入。
 

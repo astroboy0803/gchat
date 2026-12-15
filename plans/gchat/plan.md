@@ -2,13 +2,13 @@
 
 ## 目的
 
-建立一套純 Rust 實作、零小眾逆向依賴的極簡跨平台 CLI 工具（`gchat`），直接透過 **Google 官方原版 Chrome** 與原廠 Chrome DevTools Protocol（**`--remote-debugging-pipe`**，不開啟任何 TCP 監聽埠）操作 `gemini.google.com`。讓 `agy`、`codex` 或任何終端機 AI Agent 能在 **macOS 本機** 與 **無頭 Linux VPS（Oracle Cloud ARM64 Ubuntu）** 上，安全、輕量、極省呼叫端 Token 地善用 Gemini 網頁版額度，並支援持續多輪對話與嚴格模型切換。
+建立一套純 Rust 實作、零小眾逆向依賴的極簡跨平台 CLI 工具（`gchat`），直接透過 **Google 官方原版 Chrome** 與原廠 Chrome DevTools Protocol（**`--remote-debugging-pipe`**，不開啟任何 TCP 監聽埠）操作 `gemini.google.com`。讓 `agy`、`codex` 或任何終端機 AI Agent 能在 **macOS 本機** 與 **無頭 Linux 伺服器（ARM64 / x86_64）** 上，安全、輕量、極省呼叫端 Token 地善用 Gemini 網頁版額度，並支援持續多輪對話與嚴格模型切換。
 
 ## 使用情境
 
 | 角色 | 時機 | 要完成的結果 |
 |---|---|---|
-| 使用者 | 首次登入或憑證過期補登 | 執行 `gchat login`；macOS 開啟原版 Chrome 視窗、OCI Linux 啟動僅綁 `127.0.0.1` 的臨時虛擬畫面（`xvfb` + `x11vnc` + `novnc` 經 SSH 隧道），由使用者親手輸入帳密與 2FA；登完立刻關閉畫面，登入態留存在獨立 `--user-data-dir`（`chmod 700`）。 |
+| 使用者 | 首次登入或憑證過期補登 | 執行 `gchat login`；macOS 開啟原版 Chrome 視窗、無頭 Linux 啟動僅綁 `127.0.0.1` 的臨時虛擬畫面（`xvfb` + `x11vnc` + `novnc` 經 SSH 隧道），由使用者親手輸入帳密與 2FA；登完立刻關閉畫面，登入態留存在獨立 `--user-data-dir`（`chmod 700`）。 |
 | 使用者 / Agent | 查詢可用模型 | 執行 `gchat models`，讀取 Gemini 網頁版即時模型選單並回傳精簡模型清單。 |
 | `agy` / `codex` / Agent | 發起新對話或延續多輪 | 執行 `gchat ask [--session <id>] [--model <name>] [--file <path>] [--json] <prompt>`；極簡輸出正文與 `session_id`，不回傳 DOM／網頁樹／多餘雜訊。 |
 | 使用者 / Agent | 管理本機對話對應 | 執行 `gchat sessions list` / `remove <id>` 管理本機 `session_id ↔ conversation_url` 索引（不刪除 Gemini 雲端對話）。 |
@@ -48,7 +48,7 @@
 
 ### 平台範圍與部署
 - **macOS（Apple Silicon / ARM64）**：原生使用 Google 官方 Chrome，支援視窗登入與無頭日常執行。
-- **Linux VPS（Oracle Cloud Ubuntu ARM64 / x86_64）**：原生使用 Google 官方 Linux ARM64 Chrome（或系統 Chromium fallback）；首次登入／補登採臨時 `127.0.0.1` `xvfb + x11vnc + novnc` 搭配 SSH 隧道，日常優先 `--headless=new`（若 OCI 實測被擋則支援 `--xvfb` 虛擬有頭模式）。
+- **無頭 Linux 伺服器（ARM64 / x86_64）**：原生使用 Google 官方 Linux Chrome（或系統 Chromium fallback）；首次登入／補登採臨時 `127.0.0.1` `xvfb + x11vnc + novnc` 搭配 SSH 隧道，日常優先 `--headless=new`（若無頭環境被擋則支援 `--xvfb` 虛擬有頭模式）。
 
 ### 開發與 SDD 規範
 - 100% 沿用本 repo 的 [AGENTS.md](../../AGENTS.md) 與 [開發標準](../../standards/README.md)：
@@ -73,23 +73,23 @@
 | **P1：核心模組 BDD/TDD 實作** | 依 TDD（Red → Green → Refactor）逐案實作 `cdp`、`chrome`、`gemini`、`session`、`cli`、`tools` 與入口 `main` | `cargo test --locked` 全數通過（離線假 CDP 管線覆蓋所有正常／錯誤／降級／登入牆情境） |
 | **P2：Coverage Gate 與索引核對** | 建立 `src/bin/coverage-run.rs`、`coverage-gate.rs` 與 `config/coverage.toml`，完成 `specs/index.md` SHA-256 同步 | 逐檔 Line coverage 全數 ≥ 90% 且 gate 回傳 0 |
 | **P3：macOS 本機真實 Chrome 顯式驗收** | 經使用者授權，執行 `#[ignore]` 顯式測試：本機 `login` → `models` → `ask` 多輪＋切換模型＋長文＋附件＋重啟恢復 | macOS 真實帳號（建議先用測試/副帳號）端到端通過並記錄實測限制 |
-| **P4：OCI Linux ARM64 實機驗收與 GitHub Releases** | 建立 GitHub Actions workflow 自動編譯打包 macOS ARM64 與 Linux ARM64 單一執行檔至 GitHub Releases；於 OCI Ubuntu ARM64 實機驗證臨時 `xvfb+noVNC` 登入、`--headless=new`（或 `--xvfb`）與跨日 Session 恢復 | GitHub Actions 雙平台編譯打包成功，OCI ARM64 實機端到端通過（建議使用隔離副帳號驗證） |
+| **P4：無頭 Linux ARM64 實機驗收與 GitHub Releases** | 建立 GitHub Actions workflow 自動編譯打包 macOS ARM64 與 Linux ARM64 單一執行檔至 GitHub Releases；於無頭 Linux ARM64 伺服器實機驗證臨時 `xvfb+noVNC` 登入、`--headless=new`（或 `--xvfb`）與跨日 Session 恢復 | GitHub Actions 雙平台編譯打包成功，無頭 Linux ARM64 實機端到端通過（建議使用隔離副帳號驗證） |
 
 ## 待使用者確認事項
 
 | 項目 | 建議預設 | 待確認 |
 |---|---|---|
 | 預設資料目錄 | `~/.local/share/gchat/`（`profile/` `0700`、`sessions.json` `0600`、`lock`） | 確認是否接受（可由 `--data-dir` 或環境變數覆蓋） |
-| 測試帳號策略 | P3 macOS 與 P4 OCI 實測優先使用隔離副帳號，避免主力帳號風險 | 確認實測時使用的帳號策略 |
+| 測試帳號策略 | P3 macOS 與 P4 無頭 Linux 實測優先使用隔離副帳號，避免主力帳號風險 | 確認實測時使用的帳號策略 |
 
 ## 風險與因應
 
 | 風險 | 影響 | 因應 |
 |---|---|---|
 | Gemini 網頁版前端 DOM 改版 | 模型選單或回覆選擇器失效 | 將選擇器與腳本集中於單一 `gemini` 模組並採語意化 ARIA 屬性優先；搭配網路事件交叉驗證，改版時只需修改集中位置 |
-| OCI 機房 IP 觸發 Google 驗證牆或無頭偵測 | 登入失敗或反覆 CAPTCHA | 採原版 Chrome＋獨立副帳號；實測 `--headless=new` 若被擋即切換 `--xvfb` 虛擬有頭；遇驗證立刻 fail-stop 人工處理，絕不重試 |
+| 雲端機房 IP 觸發 Google 驗證牆或無頭偵測 | 登入失敗或反覆 CAPTCHA | 採原版 Chrome＋獨立副帳號；實測 `--headless=new` 若被擋即切換 `--xvfb` 虛擬有頭；遇驗證立刻 fail-stop 人工處理，絕不重試 |
 | `--remote-debugging-pipe` 跨平台 FD 3/4 行為差異 | macOS 與 Linux 管線讀寫不一致 | P0 先查證 Chromium 官方文件與最小隔離實驗，將管線抽象為 `CdpTransport` trait，確保可測試與可替換 |
-| 主力 Google 帳號受 ToS 風控影響 | 帳號受限或停權 | 嚴守單一併發、類人節奏、不自動重試與每日用量節制；OCI 強制建議使用獨立副帳號 |
+| 主力 Google 帳號受 ToS 風控影響 | 帳號受限或停權 | 嚴守單一併發、類人節奏、不自動重試與每日用量節制；雲端無頭伺服器強制建議使用獨立副帳號 |
 
 ## 正式文件入口
 

@@ -5,7 +5,7 @@
 | 項目 | 內容 |
 |---|---|
 | 類別 | 外部瀏覽器引擎 |
-| 精確版本與來源 | macOS 本機實測 `Google Chrome 159.0.8154.59`（`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`）；官方下載與 Linux ARM64 `.deb` 安裝說明見 `https://support.google.com/chrome/answer/95346`；OCI Linux ARM64 實機版本待 P4 查證 |
+| 精確版本與來源 | macOS 本機實測 `Google Chrome 159.0.8154.59`（`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`）；官方下載與 Linux ARM64 `.deb` 安裝說明見 `https://support.google.com/chrome/answer/95346`；無頭 Linux ARM64 實機版本待 P4 查證 |
 | 用途 | 提供原廠 TLS／HTTP3／JS 執行環境與 Chrome DevTools Protocol（CDP）管線通道，供 `gchat` 操作 `gemini.google.com` 並維持獨立 Profile 登入態 |
 | 查證方式與日期 | `2026-12-14`；官方文件與本機 `--version` 查核（`--remote-debugging-pipe` 實機端到端行為待 P3／P4 顯式測試驗證） |
 

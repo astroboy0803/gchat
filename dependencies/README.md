@@ -8,4 +8,4 @@
 | `clap` | Rust 直接依賴 | 已初核（`Cargo.lock` 鎖定待 P1.1） | [clap.md](clap.md) |
 | `serde` / `serde_json` | Rust 直接依賴 | 已初核（`Cargo.lock` 鎖定待 P1.1） | [serde.md](serde.md) |
 | `libc` | Rust 直接依賴 | 已初核（`Cargo.lock` 鎖定待 P1.1） | [libc.md](libc.md) |
-| `xvfb` / `x11vnc` / `novnc` | Linux 選用登入輔助 | 已初核（OCI 實機待 P4） | [linux-login-tools.md](linux-login-tools.md) |
+| `xvfb` / `x11vnc` / `novnc` | Linux 選用登入輔助 | 已初核（Linux 實機待 P4） | [linux-login-tools.md](linux-login-tools.md) |

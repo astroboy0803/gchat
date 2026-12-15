@@ -5,9 +5,9 @@
 | 項目 | 內容 |
 |---|---|
 | 類別 | 外部程式（僅 Linux 無頭環境 `gchat login` 選用） |
-| 精確版本與來源 | Ubuntu 官方 APT 套件 `xvfb`、`x11vnc`、`novnc`／`websockify`；OCI Ubuntu ARM64 實機版本待 P4 查證 |
+| 精確版本與來源 | Ubuntu/Debian 官方 APT 套件 `xvfb`、`x11vnc`、`novnc`／`websockify`；無頭 Linux ARM64 實機版本待 P4 查證 |
 | 用途 | 在無畫面 Linux Server 上僅於 `gchat login` 期間臨時提供綁定 `127.0.0.1` 的虛擬顯示畫面，供使用者經 SSH 隧道親手完成 Google 登入與 2FA |
-| 查證方式與日期 | `2026-12-14`；架構與標準契約核對（OCI ARM64 實機安裝與驗證待 P4） |
+| 查證方式與日期 | `2026-12-14`；架構與標準契約核對（無頭 Linux ARM64 實機安裝與驗證待 P4） |
 
 ### 官方文件
 
