@@ -12,7 +12,7 @@
 | [src/chrome/mod.rs](../src/chrome/mod.rs) | `9e884ab1d676512d3c534104fc531f398623e2bb732739dd90d56d20d15480f9` | [specs/chrome/spec.md](chrome/spec.md) |
 | [src/cli/mod.rs](../src/cli/mod.rs) | `c51ba1e9b685c8a9490b4e1a215759d35cd50ed41d349f560f41b44d583ad3f9` | [specs/cli/spec.md](cli/spec.md) |
 | [src/daemon/mod.rs](../src/daemon/mod.rs) | `36ec380954aed56fce180bf9443fe9a40a542454311fac1128375a6e641d30cd` | [specs/daemon/spec.md](daemon/spec.md) |
-| [src/gemini/mod.rs](../src/gemini/mod.rs) | `26aa702b9ce20c62ac7d9067fae54280ce96068ef2e2d08902f24e66b25a4abd` | [specs/gemini/spec.md](gemini/spec.md) |
+| [src/gemini/mod.rs](../src/gemini/mod.rs) | `c622d9f8cb36bdc04aaaf11a8902b61cdb6bc26407a0385acc43d69e6910e520` | [specs/gemini/spec.md](gemini/spec.md) |
 | [src/lib.rs](../src/lib.rs) | `38036c3b92495fb6b1ebef7c581eede7b55db5b7f13f24521c01807a146b86f2` | [specs/cli/spec.md](cli/spec.md) |
 | [src/main.rs](../src/main.rs) | `3ff19b6e1de0094597bdb47ee8ef06befd50617bb0c1dca71319cb6c277f96dc` | [specs/cli/spec.md](cli/spec.md) |
 | [src/session/mod.rs](../src/session/mod.rs) | `3cdf27a0a1abfd26c2b4b0dde4e9b6e54067fe82001392801289f6dcb77b8b28` | [specs/session/spec.md](session/spec.md) |

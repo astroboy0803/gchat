@@ -108,3 +108,28 @@ Given 已辨識的 batchexecute／StreamGenerate，When HTTP 503、事件佇列�
 
 Given 導向後第一次尚未就緒、第二次就緒，When list_models，Then 等待後才安裝 bootstrap 並讀取模型。Given 附件節點不存在或上傳未就緒，When ask，Then 在送出前中止。
 單元／預設：`src/gemini/test.rs`／`waits_for_page_ready_before_bootstrap`、`attachments_require_real_node_and_readiness`；合成 CDP，不需清理。
+
+### GM-T09：Runtime JavaScript 例外
+
+Given Runtime.evaluate 同時含錯誤物件 value 與 exceptionDetails，When eval_json，Then 優先回 Protocol 並包含 description；無 description 時使用 text。
+單元／預設：`src/gemini/test.rs`／`runtime_exceptions_precede_payload_decoding`，記憶體 CDP，無需清理。
+
+### GM-T10：新版中英文 DOM 契約
+
+Given 新版自訂元件模型按鈕、radio 項目、checked／lock 狀態與 Quill 編輯器，When 安裝 helper，Then 使用內層 button、模型專屬範圍與可靠 insertText，不直接覆寫正文；送出等待可用按鈕，無控制時不送出。
+單元／預設：`src/gemini/test.rs`／`bootstrap_supports_localized_structural_controls`，檢查 helper 必要契約；實際 DOM 由本機顯式唯讀探測核對。停止按鈕與回覆區的新對話頁無實例，仍待顯式生成驗證。
+
+### GM-T11：切換模型等待自然關閉與正文擷取
+
+Given 選取模型後有關閉動畫，When 執行 SelectModel，Then 點擊後先等待最多 1500ms 再 finally 清理；已關閉時不再點擊，僅等待 backdrop 卸載，仍開啟時先用不依賴 showing class 的 backdrop 與含 keyCode:27 的 Escape 清理，等最多 250ms；未關閉才回退模式按鈕並等最多 1500ms。Given 回覆有正文子節點，When PollReply，Then 優先讀正文、缺少時回退外層。
+單元／預設：`src/gemini/test.rs`／`model_selection_waits_before_cleanup_and_reply_prefers_body`；驗證注入 JS 的時序與必要選擇器契約，無外部資源、無需清理。動畫實際行為待使用者續測。
+
+### GM-T12：首次展開點擊被忽略與 backdrop 卸載
+
+Given 合成時鐘、第一個 click 被忽略、第二個 click 才出現項目，When 執行正式 openMenu JavaScript，Then 在總 deadline 前成功，恰好點擊兩次。Given 項目消失但 backdrop 仍在，When closeMenu，Then 等到 backdrop 卸載且不再點擊模型按鈕。
+單元／預設（macOS）：`src/gemini/test.rs`／`menu_retries_ignored_click_and_waits_for_overlay_detach`，以系統 JavaScriptCore 執行正式 helper 和合成 DOM／時鐘；不啟動 Chrome、不連網。Linux 不執行此平台限定測試，仍執行其他記憶體 CDP 測試。JSContext 與 JSString 測後釋放。
+
+### GM-T13：思考佔位不遮蔽正文、回覆節點不重複
+
+Given 兩輪 model-response 各含 response-container，且最新回覆先有空 markdown 思考區、後有真正 message-content，When baseline 與 PollReply，Then 都只計兩輪且正文為 ALPHA-7。另驗證 message-content 為空時略過思考 markdown、採第一個非空正文 markdown，以及所有正文節點缺少時回退外層；無 model-response 時才使用舊版節點。
+單元／預設（macOS）：`src/gemini/test.rs`／`reply_nodes_and_text_skip_thought_placeholders`；系統 JavaScriptCore 執行完整正式 bootstrap，使用合成 DOM，不讀真實對話、不啟動 Chrome。JSContext 與 JSString 測後釋放。

@@ -28,79 +28,137 @@ pub const GEMINI_BOOTSTRAP_JS: &str = r#"(() => {
     }
     return { status: 'ok', detail: '' };
   };
-  window.__gchatActiveModel = () => {
-    const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"], button[aria-label*="model" i], [data-test-id="model-selector"]');
-    return textOf(btn) || 'default';
+  const visible = el => Boolean(el && el.getClientRects().length);
+  const enabled = el => el && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  const menuButton = () => {
+    const host = document.querySelector('[data-test-id="bard-mode-menu-button"], [data-test-id="model-selector"]');
+    return host ? (host.matches('button') ? host : host.querySelector('button')) :
+      document.querySelector('bard-mode-switcher button, button[aria-label*="model" i], button[aria-label*="模式挑選器"]');
   };
-  const menuButton = () => document.querySelector('button[data-test-id="bard-mode-menu-button"], button[aria-label*="model" i], [data-test-id="model-selector"]');
-  const menuItems = () => Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
+  const menuPanel = () => document.querySelector('[data-test-id="gem-mode-menu"], [data-test-id="bard-mode-popover-menu"], .cdk-overlay-pane [role="menu"], .cdk-overlay-pane [role="listbox"]');
+  const menuItems = () => {
+    const panel = menuPanel();
+    if (!panel) return [];
+    const specific = panel.querySelectorAll('[data-test-id^="bard-mode-option-"], [role="menuitemradio"]');
+    return Array.from(specific.length ? specific : panel.querySelectorAll('[role="option"], [role="menuitem"]'))
+      .filter(el => visible(el) && (specific.length || el.getAttribute('aria-expanded') === null));
+  };
+  const modelName = el => textOf(el.querySelector('.label')) || textOf(el).split('\n')[0].trim();
+  const selected = el => el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true' || el.classList.contains('selected');
+  const available = el => enabled(el) && !String(el.getAttribute('data-mode-id') || '').startsWith('upsell') &&
+    !el.querySelector('mat-icon[fonticon="lock"], mat-icon[data-mat-icon-name="lock"]');
   const openMenu = async () => {
-    const button = menuButton();
-    if (!button) throw new Error('model selector missing');
-    if (button.getAttribute('aria-expanded') !== 'true') button.click();
-    const deadline = performance.now() + 5000;
-    while (!menuItems().length && performance.now() < deadline) await new Promise(r => setTimeout(r, 50));
-    if (!menuItems().length) throw new Error('model menu timeout');
+    const deadline = performance.now() + 10000;
+    while (performance.now() < deadline) {
+      if (menuItems().length) return;
+      const button = menuButton();
+      if (visible(button) && enabled(button)) {
+        button.click();
+        const attemptDeadline = Math.min(deadline, performance.now() + 500);
+        while (performance.now() < attemptDeadline) {
+          if (menuItems().length) {
+            await new Promise(r => setTimeout(r, 200));
+            return;
+          }
+          await new Promise(r => setTimeout(r, 50));
+        }
+      }
+      await new Promise(r => setTimeout(r, 50));
+    }
+    throw new Error('model menu timeout: selector or options missing');
   };
-  const closeMenu = () => {
-    const panel = document.querySelector('[role="menu"], [role="listbox"]');
-    (panel || document).dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true}));
-    const button = menuButton();
-    if (button && button.getAttribute('aria-expanded') === 'true') button.click();
+  const closeMenu = async () => {
+    const waitForDetach = async () => {
+      const detachDeadline = performance.now() + 200;
+      while (document.querySelector('.cdk-overlay-backdrop') && performance.now() < detachDeadline)
+        await new Promise(r => setTimeout(r, 25));
+    };
+    if (!menuItems().length) return await waitForDetach();
+    const backdrop = document.querySelector('.cdk-overlay-backdrop');
+    if (backdrop) backdrop.click();
+    for (const target of [document.body, document]) {
+      target?.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true}));
+    }
+    const dismissDeadline = performance.now() + 250;
+    while (menuItems().length && performance.now() < dismissDeadline) await new Promise(r => setTimeout(r, 25));
+    if (!menuItems().length) return await waitForDetach();
+    menuButton()?.click();
+    const deadline = performance.now() + 1500;
+    while (menuItems().length && performance.now() < deadline) await new Promise(r => setTimeout(r, 25));
+    if (menuItems().length) throw new Error('model menu did not close');
+    await waitForDetach();
   };
   window.__gchatListModels = async () => {
     try {
-    await openMenu();
-    const active = window.__gchatActiveModel();
-    const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
-    return items.map((el) => {
-      const name = textOf(el).split('\n')[0].trim();
-      const disabled = el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true';
-      const selected = el.getAttribute('aria-selected') === 'true' || name.toLowerCase() === active.toLowerCase();
-      return { name, selected, available: !disabled };
-    }).filter((m) => m.name.length > 0);
-    } finally { closeMenu(); }
+      await openMenu();
+      return menuItems().map(el => ({name:modelName(el), selected:selected(el), available:Boolean(available(el))})).filter(m => m.name);
+    } finally { await closeMenu(); }
   };
-  window.__gchatSelectModel = async (target) => {
+  window.__gchatActiveModel = async () => {
+    const models = await window.__gchatListModels();
+    const active = models.filter(m => m.selected);
+    if (active.length !== 1) throw new Error('expected exactly one selected model');
+    return active[0].name;
+  };
+  window.__gchatSelectModel = async target => {
     try {
-    await openMenu();
-    const norm = String(target || '').trim().toLowerCase();
-    const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [data-test-id*="mode-option"]'));
-    const hit = items.find((el) => textOf(el).split('\n')[0].trim().toLowerCase() === norm);
-    if (!hit) return false;
-    hit.click();
-    await new Promise(r => setTimeout(r, 100));
-    return true;
-    } finally { closeMenu(); }
+      await openMenu();
+      const norm = String(target || '').trim().toLowerCase();
+      const hit = menuItems().find(el => modelName(el).toLowerCase() === norm);
+      if (!hit || !available(hit)) return false;
+      hit.click();
+      const deadline = performance.now() + 1500;
+      while (menuItems().length && performance.now() < deadline) await new Promise(r => setTimeout(r, 25));
+      return true;
+    } finally { await closeMenu(); }
   };
-  window.__gchatBaseline = () => {
-    const nodes = document.querySelectorAll('model-response, [data-response-id], .response-container');
-    return { count: nodes.length };
+  const responseNodes = () => {
+    const nodes = document.querySelectorAll('model-response');
+    return Array.from(nodes.length ? nodes : document.querySelectorAll('[data-response-id], .response-container'));
   };
-  window.__gchatSubmit = (prompt) => {
-    const box = document.querySelector('[role="textbox"], rich-textarea textarea, textarea');
-    if (!box) return false;
+  window.__gchatBaseline = () => ({ count: responseNodes().length });
+  const editor = () => document.querySelector('rich-textarea [role="textbox"][contenteditable="true"], rich-textarea .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], rich-textarea textarea, textarea');
+  const iconButton = names => Array.from(document.querySelectorAll('button')).find(b => visible(b) &&
+    Array.from(b.querySelectorAll('mat-icon')).some(i => names.includes(i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || textOf(i))));
+  const sendButton = () => iconButton(['arrow_upward', 'send']) || document.querySelector('button[data-test-id="send-button"], [data-test-id="send-button"] button, button[aria-label*="Send" i], button[aria-label="傳送訊息"], button[aria-label="送出"]');
+  window.__gchatSubmit = async prompt => {
+    const box = editor();
+    if (!box || !visible(box)) return false;
     box.focus();
-    if ('value' in box) {
-      box.value = prompt;
-    } else {
-      box.textContent = prompt;
+    if (box.isContentEditable) {
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(box);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    } else { box.select(); }
+    if (!document.execCommand('insertText', false, prompt)) return false;
+    const inserted = box.isContentEditable ? box.innerText : box.value;
+    if (inserted.trim() !== prompt.trim()) return false;
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline) {
+      const send = sendButton();
+      if (visible(send) && enabled(send)) { send.click(); return true; }
+      await new Promise(r => setTimeout(r, 50));
     }
-    box.dispatchEvent(new Event('input', { bubbles: true }));
-    const send = document.querySelector('button[aria-label*="Send" i], button[data-test-id="send-button"]');
-    if (send) { send.click(); return true; }
-    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    return true;
+    return false;
   };
   window.__gchatPollReply = () => {
-    const nodes = Array.from(document.querySelectorAll('model-response, [data-response-id], .response-container'));
+    const nodes = responseNodes();
     const last = nodes[nodes.length - 1];
-    const stop = document.querySelector('button[aria-label*="Stop" i], button.stop-button');
-    const thoughts = last ? Boolean(last.querySelector('[data-test-id*="thought" i], .thought-container')) : false;
+    const stop = iconButton(['stop', 'stop_circle']) || document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button');
+    const thoughts = last ? Boolean(last.querySelector('model-thoughts, [data-test-id*="thought" i], .thought-container')) : false;
+    const body = last && (
+      [last.querySelector('message-content .markdown'), last.querySelector('message-content')]
+        .find(el => el && !el.closest('model-thoughts') && textOf(el)) ||
+      Array.from(last.querySelectorAll('.markdown'))
+        .find(el => !el.closest('model-thoughts') && textOf(el)) ||
+      last
+    );
     return {
       count: nodes.length,
-      generating: Boolean(stop),
-      text: textOf(last),
+      generating: visible(stop),
+      text: textOf(body),
       has_thoughts: thoughts,
       url: String(window.location && window.location.href || '')
     };
@@ -264,6 +322,14 @@ impl<T: CdpTransport> GeminiPage<T> {
             sid,
             timeout,
         )?;
+        if let Some(details) = res.get("exceptionDetails") {
+            let text = details
+                .pointer("/exception/description")
+                .and_then(Value::as_str)
+                .or_else(|| details.get("text").and_then(Value::as_str))
+                .unwrap_or("JavaScript evaluation failed");
+            return Err(GeminiError::Protocol(text.to_owned()));
+        }
         res.pointer("/result/value")
             .cloned()
             .ok_or_else(|| GeminiError::Protocol("missing Runtime.evaluate result.value".into()))
@@ -614,7 +680,7 @@ impl<T: CdpTransport> GeminiPage<T> {
     }
 }
 
-const READY_JS: &str = r#"document.readyState !== 'loading' && Boolean(document.querySelector('[role="textbox"], textarea, a[href*="accounts.google.com/ServiceLogin"], iframe[src*="recaptcha"]') || location.hostname === 'accounts.google.com' || /reached your limit|too many requests|unusual traffic/i.test(document.body?.innerText || ''))"#;
+const READY_JS: &str = r#"document.readyState !== 'loading' && Boolean(document.querySelector('rich-textarea [contenteditable="true"][role="textbox"], [role="textbox"], textarea, a[href*="accounts.google.com/ServiceLogin"], iframe[src*="recaptcha"]') || location.hostname === 'accounts.google.com' || /reached your limit|too many requests|unusual traffic/i.test(document.body?.innerText || ''))"#;
 const ATTACHMENTS_READY_JS: &str = r#"(async () => {
  const deadline = performance.now() + 30000;
  while (performance.now() < deadline) {

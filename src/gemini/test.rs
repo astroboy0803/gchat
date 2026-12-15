@@ -460,3 +460,232 @@ fn attachments_require_real_node_and_readiness() {
         );
     }
 }
+
+#[test]
+fn runtime_exceptions_precede_payload_decoding() {
+    for (details, expected) in [
+        (
+            json!({"text":"Uncaught","exception":{"description":"Error: model selector missing"}}),
+            "model selector missing",
+        ),
+        (json!({"text":"Promise rejected"}), "Promise rejected"),
+    ] {
+        let transport = ScriptedTransport {
+            responses: vec![
+                json!({"id":1,"result":{"result":{"value":{}},"exceptionDetails":details}}),
+            ]
+            .into(),
+            sent_methods: vec![],
+            submit_count: 0,
+        };
+        let mut page = GeminiPage::new(CdpClient::new(transport));
+        assert!(
+            matches!(page.eval_json("synthetic"),Err(GeminiError::Protocol(reason)) if reason.contains(expected))
+        );
+    }
+}
+
+#[test]
+fn bootstrap_supports_localized_structural_controls() {
+    for required in [
+        r#"[data-test-id="bard-mode-menu-button"]"#,
+        "menuitemradio",
+        "aria-checked",
+        r#"fonticon="lock""#,
+        "upsell",
+        "rich-textarea",
+        r#"contenteditable="true""#,
+        "execCommand('insertText'",
+        "傳送訊息",
+        "停止",
+        "arrow_upward",
+        "aria-disabled",
+    ] {
+        assert!(GEMINI_BOOTSTRAP_JS.contains(required), "missing {required}");
+    }
+    assert!(!GEMINI_BOOTSTRAP_JS.contains("box.textContent = prompt"));
+    assert!(!GEMINI_BOOTSTRAP_JS.contains("key: 'Enter'"));
+}
+
+#[test]
+fn model_selection_waits_before_cleanup_and_reply_prefers_body() {
+    let select = GEMINI_BOOTSTRAP_JS
+        .split("window.__gchatSelectModel =")
+        .nth(1)
+        .unwrap()
+        .split("window.__gchatBaseline")
+        .next()
+        .unwrap();
+    let clicked = select.find("hit.click();").unwrap();
+    let wait = select
+        .find("performance.now() + 1500")
+        .expect("wait for natural close");
+    let cleanup = select.find("finally { await closeMenu(); }").unwrap();
+    assert!(clicked < wait && wait < cleanup);
+    assert!(select[wait..cleanup].contains("while (menuItems().length"));
+    let close = GEMINI_BOOTSTRAP_JS
+        .split("const closeMenu =")
+        .nth(1)
+        .unwrap()
+        .split("window.__gchatListModels")
+        .next()
+        .unwrap();
+    assert!(
+        close
+            .find("if (!menuItems().length) return await waitForDetach();")
+            .unwrap()
+            < close.find("dispatchEvent").unwrap()
+    );
+    assert!(close.contains("menuButton()?.click()"));
+    assert!(close.contains("keyCode:27"));
+    assert!(close.contains("[document.body, document]"));
+    assert!(close.contains("performance.now() + 250"));
+    assert!(!close.contains("cdk-overlay-backdrop-showing"));
+    assert!(
+        close.find("performance.now() + 250").unwrap()
+            < close.find("menuButton()?.click()").unwrap()
+    );
+    assert!(close.contains("performance.now() + 1500"));
+    assert!(close.contains("backdrop.click()"));
+    assert!(GEMINI_BOOTSTRAP_JS.contains("last.querySelector('message-content .markdown')"));
+    assert!(GEMINI_BOOTSTRAP_JS.contains("text: textOf(body)"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn menu_retries_ignored_click_and_waits_for_overlay_detach() {
+    let helpers = GEMINI_BOOTSTRAP_JS
+        .split("  const openMenu =")
+        .nth(1)
+        .unwrap()
+        .split("  window.__gchatListModels")
+        .next()
+        .unwrap();
+    let source = format!(
+        r#"
+        var now = 0, clicks = 0, opened = false, detached = false;
+        var completed = false, failure = false, closeCompleted = false;
+        const performance = {{ now: () => now }};
+        const setTimeout = (callback, ms) => {{ now += ms; callback(); }};
+        const menuItems = () => opened ? [{{}}] : [];
+        const menuButton = () => ({{click: () => {{ clicks++; if (clicks >= 2) opened = true; }} }});
+        const visible = () => true, enabled = () => true;
+        const document = {{body: {{dispatchEvent(){{}}}}, dispatchEvent(){{}},
+          querySelector: () => {{ if(now < 850) return {{click(){{}}}}; detached = true; return null; }} }};
+        const KeyboardEvent = function(){{}};
+        const menuPanel = () => null;
+        const openMenu = {helpers}
+        openMenu().then(async () => {{
+          completed = true;
+          opened = false;
+          await closeMenu();
+          closeCompleted = true;
+        }}).catch(() => {{ failure = true; }});
+    "#
+    );
+    assert_javascript(&source, "completed && !failure && closeCompleted && clicks === 2 && detached && now >= 850 && now < 10000");
+}
+
+#[cfg(target_os = "macos")]
+fn assert_javascript(source: &str, condition: &str) {
+    use std::ffi::{c_char, c_void, CString};
+    #[link(name = "JavaScriptCore", kind = "framework")]
+    unsafe extern "C" {
+        fn JSGlobalContextCreate(class: *const c_void) -> *mut c_void;
+        fn JSGlobalContextRelease(ctx: *mut c_void);
+        fn JSStringCreateWithUTF8CString(s: *const c_char) -> *mut c_void;
+        fn JSStringRelease(s: *mut c_void);
+        fn JSEvaluateScript(
+            ctx: *mut c_void,
+            script: *mut c_void,
+            object: *const c_void,
+            url: *const c_void,
+            line: i32,
+            exception: *mut *mut c_void,
+        ) -> *mut c_void;
+        fn JSValueToBoolean(ctx: *mut c_void, value: *mut c_void) -> bool;
+    }
+    unsafe fn eval(ctx: *mut c_void, source: &str) -> *mut c_void {
+        let source = CString::new(source).unwrap();
+        let script = JSStringCreateWithUTF8CString(source.as_ptr());
+        let mut exception = std::ptr::null_mut();
+        let result = JSEvaluateScript(
+            ctx,
+            script,
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            &mut exception,
+        );
+        JSStringRelease(script);
+        assert!(
+            exception.is_null(),
+            "JavaScript fixture must evaluate successfully"
+        );
+        result
+    }
+
+    unsafe {
+        let ctx = JSGlobalContextCreate(std::ptr::null());
+        eval(ctx, source);
+        let passed = JSValueToBoolean(ctx, eval(ctx, condition));
+        JSGlobalContextRelease(ctx);
+        assert!(passed, "JavaScript behavior assertion failed: {condition}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn reply_nodes_and_text_skip_thought_placeholders() {
+    let fixture = r#"
+      var window = {location:{href:'https://gemini.google.com/app/synthetic'}};
+      const blank = {innerText:'', closest:()=>({})};
+      const thought = {innerText:'thinking text', closest:()=>({})};
+      const answer = {innerText:'ALPHA-7', closest:()=>null};
+      const emptyContent = {innerText:'', closest:()=>null};
+      const content = {innerText:'ALPHA-7', closest:()=>null};
+      var mode = 'nested';
+      const last = {
+        innerText:'outer fallback',
+        querySelector(selector) {
+          if(selector === '.markdown, message-content') return blank;
+          if(selector === 'message-content .markdown') return mode === 'nested' ? answer : blank;
+          if(selector === 'message-content') return mode === 'content' ? content : emptyContent;
+          if(selector.includes('thought')) return blank;
+          return null;
+        },
+        querySelectorAll(selector) {
+          if(selector === '.markdown') return mode === 'fallback' ? [blank,thought,answer] : [blank];
+          return [];
+        }
+      };
+      const earlier = {innerText:'earlier'};
+      const child = {innerText:''};
+      var canonical = true;
+      const document = {
+        querySelectorAll(selector) {
+          if(selector === 'model-response') return canonical ? [earlier,last] : [];
+          if(selector === '[data-response-id], .response-container') return [earlier,last];
+          if(selector === 'model-response, [data-response-id], .response-container') return [earlier,child,last,child];
+          return [];
+        },
+        querySelector:()=>null
+      };
+    "#;
+    let checks = r#"
+      var passed = window.__gchatBaseline().count === 2;
+      passed = passed && window.__gchatPollReply().count === 2 && window.__gchatPollReply().text === 'ALPHA-7';
+      mode = 'content';
+      passed = passed && window.__gchatPollReply().text === 'ALPHA-7';
+      mode = 'fallback';
+      passed = passed && window.__gchatPollReply().text === 'ALPHA-7';
+      mode = 'outer';
+      passed = passed && window.__gchatPollReply().text === 'outer fallback';
+      canonical = false;
+      passed = passed && window.__gchatBaseline().count === 2 && window.__gchatPollReply().count === 2;
+    "#;
+    assert_javascript(
+        &format!("{fixture}\n{GEMINI_BOOTSTRAP_JS};\n{checks}"),
+        "passed",
+    );
+}

@@ -141,3 +141,13 @@
 導向後以單調時鐘 deadline 輪詢，須 document.readyState 非 loading，且登入牆、風控提示或輸入框出現才安裝 helper。模型清單與切換以 async Promise 展開選單並等待項目，結束時關閉選單。附件先取得 DOM document，再查詢 input[type="file"] 的非零 nodeId，設定檔案後等待上傳指示消失且附件項目出現。
 
 僅接納目標 session 的 Network.requestWillBeSent 中 URL 含 StreamGenerate 或 batchexecute 的 requestId。每個相關 request 須 HTTP 2xx 且 loadingFinished；相關失敗、非 2xx 或事件遺失皆回報 UncertainResult。正文穩定時間使用 Instant，預設 1.5 秒；測試可設零。
+
+### Runtime 錯誤與新版介面
+
+Runtime.evaluate 若有 exceptionDetails，優先回傳 Protocol，內容包含 exception.description 或 text，不解析錯誤物件為業務資料。模型按鈕支援 data-test-id 所在自訂元件的內層 button；模型清單限模型選單內項目，支援 menuitemradio、aria-checked，排除設定子選單，以 lock 圖示或 upsell 標記識別不可用模型。讀取與切換驗證使用同一模型項目名稱，避免頁首簡稱與完整選項不一致。開啟選單須等待延遲載入的按鈕，完成後關閉 overlay。
+
+輸入鎖定 rich-textarea 的 role=textbox/contenteditable 編輯器（不選 Quill clipboard），以 execCommand insertText 通知編輯器；等待真正可見、可用的送出按鈕才點擊。送出／停止控制優先使用結構屬性及 mat-icon，並支援英文與繁體中文 aria-label；無可用送出控制時回傳失敗，不以合成 Enter 假報已送出。
+
+模型項目點擊後先輪詢最多 1500ms 等待自然關閉，才進入 finally 清理。closeMenu 對已關閉選單不再點擊，僅等待 backdrop 卸載後返回；仍開啟時先點擊 .cdk-overlay-backdrop，並在 document.body 與 document 派發含 keyCode:27 的 Escape，等待最多 250ms；仍未關閉才點擊模式按鈕，等待最多 1500ms，最後未關閉才回報錯誤。回覆節點共用 responseNodes()：優先 model-response，完全沒有時才回退 [data-response-id], .response-container。正文依序採用非空的 message-content .markdown、message-content，再找第一個不在 model-thoughts 內且文字非空的 .markdown，最後回退整個最後回覆。
+
+展開選單每次點擊最多等待 500ms（不超過總計 10 秒 deadline）；未出現項目就回到外層重新點擊，避免 overlay 退出動畫忽略第一次 click 後等待到總逾時。關閉後不再點擊按鈕，另等最多 200ms 直到 backdrop 卸載，包含清理入口時項目已消失的情況。
