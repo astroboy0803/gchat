@@ -229,3 +229,35 @@ fn fd_pipe_partial_eof_is_protocol_error() {
         matches!(transport.recv_frame(Instant::now()+Duration::from_secs(1)),Err(CdpError::Protocol(reason)) if reason.contains("truncated"))
     );
 }
+
+#[test]
+fn fd_pipe_send_to_closed_peer_is_closed() {
+    use std::os::unix::net::UnixStream;
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut transport =
+        super::FdPipeTransport::new(a.try_clone().unwrap().into(), a.into()).unwrap();
+    drop(b);
+    assert!(matches!(
+        transport.send_frame_until("test", Instant::now() + Duration::from_secs(1)),
+        Err(CdpError::Closed)
+    ));
+}
+
+#[test]
+fn pipe_disconnect_errors_match_eof_semantics() {
+    use std::io::{Error, ErrorKind};
+    for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
+        assert!(matches!(
+            super::pipe_io_error(Error::from(kind), false),
+            CdpError::Closed
+        ));
+        assert!(
+            matches!(super::pipe_io_error(Error::from(kind), true), CdpError::Protocol(reason) if reason.contains("truncated"))
+        );
+    }
+    for partial in [false, true] {
+        assert!(
+            matches!(super::pipe_io_error(Error::from(ErrorKind::PermissionDenied), partial), CdpError::Io(error) if error.kind()==ErrorKind::PermissionDenied)
+        );
+    }
+}

@@ -89,3 +89,8 @@ CDP-T06 同時由 `src/cdp/test.rs`／`fd_pipe_write_timeout_and_frame_errors` �
 
 Given 兩個 page client 使用同一 pipe 且原始 command id 相同，When 交錯收到兩頁事件與反序回覆，Then 還原各自 command id、事件不混收；佇列溢位可觀察。
 單元／預設：`src/cdp/test.rs`／`shared_pipe_routes_reversed_responses_and_session_events`；記憶體合成傳輸，不需清理。
+
+### CDP-T08：斷管與重設連線
+
+Given 合成 UnixStream 的對端已關閉，When send_frame_until，Then 回 Closed。Given ConnectionReset／BrokenPipe 與空／非空接收緩衝，When 分類錯誤，Then 分別回 Closed／truncated Protocol；其他錯誤保持 Io。
+單元／預設：`src/cdp/test.rs`／`fd_pipe_send_to_closed_peer_is_closed`、`pipe_disconnect_errors_match_eof_semantics`；合成 UnixStream 與 ErrorKind，不啟動 Chrome，FD 隨 scope 關閉。Linux 寫滿後關閉讀端的整合情境沿用 CDP-T06。

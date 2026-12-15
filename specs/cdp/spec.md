@@ -133,3 +133,7 @@
 ### 共用 pipe 分派
 
 同一 Chrome 的多個 page client 共用一條 pipe：送出時配置全域唯一 command id，回覆還原呼叫端 id，事件依 target session 分派。跨 session 的回覆與事件須暫存，不得被其他 page 取走；事件佇列仍有上限，任何丟棄均納入 dropped_events。
+
+### 對端中斷的跨平台分類
+
+真實 FD 讀寫遇到 ConnectionReset 或 BrokenPipe 視同 EOF：送出回 Closed；接收未累積內容時回 Closed，已有非空半幀時回 truncated Protocol。其他 I/O 錯誤維持 Io。

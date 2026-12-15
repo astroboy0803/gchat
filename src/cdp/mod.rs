@@ -206,7 +206,7 @@ impl CdpTransport for FdPipeTransport {
                         e.kind(),
                         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                     ) => {}
-                Err(e) => return Err(CdpError::Io(e)),
+                Err(e) => return Err(pipe_io_error(e, false)),
             }
         }
         Ok(())
@@ -238,9 +238,19 @@ impl CdpTransport for FdPipeTransport {
                         e.kind(),
                         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                     ) => {}
-                Err(e) => return Err(CdpError::Io(e)),
+                Err(e) => return Err(pipe_io_error(e, !frame.is_empty())),
             }
         }
+    }
+}
+
+fn pipe_io_error(error: io::Error, partial_frame: bool) -> CdpError {
+    match error.kind() {
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe if partial_frame => {
+            CdpError::Protocol("truncated frame before NUL delimiter".into())
+        }
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe => CdpError::Closed,
+        _ => CdpError::Io(error),
     }
 }
 
