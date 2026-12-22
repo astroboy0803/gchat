@@ -157,7 +157,13 @@ fn executes_full_coverage_pipeline_and_handles_stage_failures() {
             fail_at: Some(stage),
             calls: 0,
         };
-        assert!(execute_coverage_with_runner(&run_args, &mut failing).is_err());
+        let error = execute_coverage_with_runner(&run_args, &mut failing).unwrap_err();
+        if stage == 1 {
+            assert!(
+                error.contains("boom"),
+                "failed test output must be retained"
+            );
+        }
     }
 
     // Exercise RealRunner with a harmless `/bin/echo`

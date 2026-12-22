@@ -97,12 +97,16 @@ fn business_requests_are_paced_and_idle_shutdown() {
     let sock = root.join("gchat.sock");
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = calls.clone();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let server = DaemonServer::start_with_handler(
         &sock,
         Duration::from_millis(30),
-        Duration::from_millis(30),
+        Duration::MAX,
         move |r| {
             seen.lock().unwrap().push((Instant::now(), r));
+            entered_tx.send(()).unwrap();
+            barrier.wait();
             DaemonResponse {
                 ok: true,
                 message: "result".into(),
@@ -111,16 +115,18 @@ fn business_requests_are_paced_and_idle_shutdown() {
     )
     .unwrap();
     let client = DaemonClient::new(&sock);
-    assert!(
-        client
+    let models_client = DaemonClient::new(&sock);
+    let models = std::thread::spawn(move || {
+        models_client
             .send(&DaemonRequest::Models {
                 chrome_bin: None,
-                use_xvfb: false
+                use_xvfb: false,
             })
             .unwrap()
-            .ok
-    );
+    });
+    entered_rx.recv().unwrap();
     let request = AskRequest {
+        model_explicit: true,
         conversation_url: Some("https://gemini.google.com/app/test".into()),
         model: Some("Pro".into()),
         prompt: "synthetic".into(),
@@ -136,10 +142,14 @@ fn business_requests_are_paced_and_idle_shutdown() {
             .unwrap()
             .ok
     );
+    assert!(models.join().unwrap().ok);
+    assert!(client.shutdown().unwrap().ok);
     server.wait();
     let seen = calls.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert!(seen[1].0.duration_since(seen[0].0) >= Duration::from_millis(25));
+    // 精確節流時間由 pacing_gate_releases_one_per_interval 的假時鐘案例驗證。
+    // 此處 handler 被排程的時刻不代表放行時刻，不能以 OS 排程延遲當節流證據。
+    assert!(seen[1].0 >= seen[0].0);
     assert!(matches!(&seen[1].1, DaemonRequest::Ask {request:r,..} if r == &request));
     assert!(!sock.exists());
     fs::remove_dir_all(root).unwrap();

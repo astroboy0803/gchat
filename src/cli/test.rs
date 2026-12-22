@@ -38,11 +38,13 @@ impl FakeBackend {
             })),
             next_models: Some(Ok(vec![
                 ModelInfo {
+                    description: None,
                     name: "Fast".into(),
                     selected: true,
                     available: true,
                 },
                 ModelInfo {
+                    description: None,
                     name: "Pro".into(),
                     selected: false,
                     available: true,
@@ -214,6 +216,7 @@ fn ask_creates_continues_and_switches_model() {
         "",
     );
     assert_eq!(c1, exit_code::OK);
+    assert!(b.last_req.as_ref().unwrap().model_explicit);
     let v1: Value = serde_json::from_str(&out1).unwrap();
     let sid = v1["session_id"].as_str().unwrap().to_string();
 
@@ -232,6 +235,7 @@ fn ask_creates_continues_and_switches_model() {
         "",
     );
     assert_eq!(c2, exit_code::OK);
+    assert!(!b.last_req.as_ref().unwrap().model_explicit);
     assert_eq!(b.last_req.as_ref().unwrap().model.as_deref(), Some("Pro"));
 
     // Turn 3: mid-session switch to Thinking
@@ -460,6 +464,7 @@ fn models_and_sessions_subcommands_output_cleanly() {
             Some(Path::new("/nonexistent/chrome")),
             false,
             AskRequest {
+                model_explicit: true,
                 conversation_url: None,
                 model: None,
                 prompt: "hi".into(),
@@ -483,6 +488,7 @@ fn models_and_sessions_subcommands_output_cleanly() {
         Some(&fake_bin),
         false,
         AskRequest {
+            model_explicit: true,
             conversation_url: None,
             model: None,
             prompt: "hi".into(),
@@ -783,6 +789,7 @@ fn synthetic_chrome_daemon_round_trip_and_idle_cleanup() {
                             Some(bin),
                             false,
                             AskRequest {
+                                model_explicit: true,
                                 conversation_url: None,
                                 model: Some(model.into()),
                                 prompt: "parallel".into(),
@@ -848,12 +855,14 @@ fn synthetic_pipe_peer() {
                 let expr = params["expression"].as_str().unwrap();
                 let value = match expr {
                     "window.__gchatHealthCheck()" => json!({"status":"ok"}),
-                    "window.__gchatListModels()" => json!([
+                    "window.__gchatListModels()" | "window.__gchatListModels(false)" => json!([
                         {"name":"Fast","selected":model.as_str()=="Fast","available":true},
                         {"name":"Pro","selected":model.as_str()=="Pro","available":true}
                     ]),
                     "window.__gchatActiveModel()" => json!(model),
-                    "window.__gchatBaseline()" => json!({"count":0}),
+                    "window.__gchatBaseline()" | "window.__gchatHistoryBaseline()" => {
+                        json!({"count":0})
+                    }
                     "window.__gchatPollReply()" => {
                         json!({"count":1,"generating":parallel_pages.contains(session) && parallel_pages.len()<2,"text":"synthetic answer","url":"https://gemini.google.com/app/synthetic"})
                     }
@@ -867,7 +876,7 @@ fn synthetic_pipe_peer() {
                         .unwrap();
                         json!(true)
                     }
-                    e if e.starts_with("window.__gchatSubmit(") => {
+                    e if e.starts_with("window.__gchatSend(") => {
                         if e.contains("parallel") {
                             parallel_pages.insert(session.to_owned());
                         }
@@ -1139,6 +1148,7 @@ fn daemon_disconnect_after_request_is_uncertain_without_retry() {
     });
     let mut backend = super::ChromeBackend::default();
     let request = AskRequest {
+        model_explicit: true,
         conversation_url: Some("https://gemini.google.com/app/synthetic".into()),
         model: None,
         prompt: "synthetic".into(),
@@ -1154,5 +1164,20 @@ fn daemon_disconnect_after_request_is_uncertain_without_retry() {
         super::serve_daemon(&root, 0, 0),
         Err(GeminiError::Protocol(_))
     ));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn login_and_requests_report_profile_busy() {
+    let root = temp_dir("login_busy");
+    let _guard = FileLock::try_acquire(&root.join("daemon.lock")).unwrap();
+    let mut backend = super::ChromeBackend::default();
+    let error = backend
+        .login(&root, Some(Path::new("/usr/bin/true")), 6080)
+        .unwrap_err();
+    assert_eq!(super::map_gemini_error(error, &mut Vec::new()), 3);
+    let error = backend.list_models(&root, None, false).unwrap_err();
+    assert_eq!(super::map_gemini_error(error, &mut Vec::new()), 3);
+    drop(_guard);
     fs::remove_dir_all(root).unwrap();
 }

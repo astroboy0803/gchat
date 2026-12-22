@@ -14,3 +14,5 @@ Given 相對 work-dir 與不同的 cargo 工作目錄，When 執行 coverage pip
 | `executes_full_coverage_pipeline_and_handles_stage_failures` | 單元／預設 | 完整合成 pipeline 與階段失敗，測後清理暫存目錄 |
 
 以上測試皆位於 `src/bin/coverage-run/test.rs`，不執行真實 Chrome、不連網。
+
+executes_full_coverage_pipeline_and_handles_stage_failures 另驗證失敗測試 stderr 的 boom 會包含於回傳錯誤；有效 Red→Green。測試輸出僅合成內容。

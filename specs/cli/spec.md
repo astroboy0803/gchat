@@ -130,3 +130,7 @@
 ### Page target 接線
 
 Chrome pipe 首次連線先 `Target.getTargets`，選 `type == "page"` 的 target；無 page 時以 `Target.createTarget` 建立 `about:blank`。再以 `flatten:true` attach，後續 GeminiPage 呼叫帶回傳的 `sessionId`。後續工作各自建立並 attach 新 page，結束後關閉該 page；共用 pipe 分派依 [cdp](../cdp/spec.md)。Chrome 保留至 Daemon 閒置退出。
+
+登入持有 daemon.lock 時 models／ask 與另一個 login 回鎖忙碌結束碼 3。並行啟動的 CLI 仍等待先啟動的 daemon socket，不因短暫鎖競爭失敗。
+
+CLI 以本次是否有 --model 設定 AskRequest.model_explicit，session 自動帶入模型不設此旗標。資料轉送與來源行為依 Gemini FIX-07。

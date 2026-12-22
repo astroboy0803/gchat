@@ -109,3 +109,5 @@ Unix socket 每行一筆 JSON，`op` 使用 snake_case：
 ### 業務請求與按需啟動
 
 DaemonRequest 提供 Models 與 Ask，包含 Chrome 路徑與 xvfb 選項，Ask 攜帶完整 AskRequest。CLI 以 Unix socket 連線；未啟動時由目前執行檔按需啟動背景程序。背景程序持有獨立的 daemon.lock，僅鎖持有者可建立／清理 socket。Models 與 Ask 都經 PacingGate；Ask 以 conversation_url 作為同一對話的協調鍵。閒置秒數由啟動參數指定，活躍或排隊中任務不得觸發閒置關閉；關閉時釋放持有的 Chrome 與 socket。
+
+模型資料可含選用 description；舊資料未提供時視為 None。Profile 鎖衝突由 CLI 等待 socket 啟動後判斷，避免將正常 daemon 啟動競爭誤判成使用者登入鎖。

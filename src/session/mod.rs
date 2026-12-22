@@ -80,8 +80,8 @@ impl SessionStore {
     }
 
     fn write_file(&self, data: &SessionFile) -> Result<(), SessionError> {
-        let bytes = serde_json::to_vec_pretty(data)
-            .map_err(|e| SessionError::Corrupt(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec_pretty(data).map_err(|e| SessionError::Corrupt(e.to_string()))?;
         write_private_file(&self.path, &bytes).map_err(SessionError::Io)
     }
 

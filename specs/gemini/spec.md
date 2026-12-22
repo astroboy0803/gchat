@@ -113,9 +113,9 @@
 - 輸入 `prompt` 並送出，立即記錄 `submitted = true`。
 - 輪詢等待完成，須同時滿足：
   1. 生成期間持續檢查未跳出登入牆／CAPTCHA／429 限流；
-  2. 出現新回覆（新身分或數量增加）且正文非空；
+  2. 出現新回覆（數量增加且新版最後 turn id 與基準不同）且正文非空；
   3. DOM 中無「Stop generating」狀態，且正文在明定的穩定時間窗（例如連續 1.5 秒內兩次取樣）完全不變；
-  4. CDP 事件中屬於本輪送出後觸發的 `StreamGenerate` / `batchexecute` `requestId` 已成功結束（HTTP 2xx 且非 `loadingFailed`／取消）。
+  4. CDP 事件依頁面版本採計：新版 executeGraphqlStream 的 2xx 與 settled／正常 ERR_ABORTED 對齊；舊版 StreamGenerate / batchexecute 須成功結束。詳 FIX-02，不以新版後續 batchexecute 作完成證據。
 - 若逾時或網路與 DOM 訊號互相矛盾，回傳 `GeminiError::Timeout` / `GeminiError::UncertainResult`（皆攜帶 `submitted = true` 與已知 `conversation_url`），**嚴禁自動重送**。
 
 ## 錯誤與失敗行為
@@ -140,14 +140,51 @@
 
 導向後以單調時鐘 deadline 輪詢，須 document.readyState 非 loading，且登入牆、風控提示或輸入框出現才安裝 helper。模型清單與切換以 async Promise 展開選單並等待項目，結束時關閉選單。附件先取得 DOM document，再查詢 input[type="file"] 的非零 nodeId，設定檔案後等待上傳指示消失且附件項目出現。
 
-僅接納目標 session 的 Network.requestWillBeSent 中 URL 含 StreamGenerate 或 batchexecute 的 requestId。每個相關 request 須 HTTP 2xx 且 loadingFinished；相關失敗、非 2xx 或事件遺失皆回報 UncertainResult。正文穩定時間使用 Instant，預設 1.5 秒；測試可設零。
+僅接納目標 session 的 Network.requestWillBeSent：新版 URL 含 executeGraphqlStream，舊版含 StreamGenerate 或 batchexecute，依 FIX-02 分流。舊版每個相關 request 須 HTTP 2xx 且 loadingFinished；新版 GraphQL 依 FIX-02 的 settled 與 ERR_ABORTED 規則。非 2xx 或事件遺失皆回報 UncertainResult。正文穩定時間使用 Instant，預設 1.5 秒；測試可設零。
 
 ### Runtime 錯誤與新版介面
 
 Runtime.evaluate 若有 exceptionDetails，優先回傳 Protocol，內容包含 exception.description 或 text，不解析錯誤物件為業務資料。模型按鈕支援 data-test-id 所在自訂元件的內層 button；模型清單限模型選單內項目，支援 menuitemradio、aria-checked，排除設定子選單，以 lock 圖示或 upsell 標記識別不可用模型。讀取與切換驗證使用同一模型項目名稱，避免頁首簡稱與完整選項不一致。開啟選單須等待延遲載入的按鈕，完成後關閉 overlay。
 
-輸入鎖定 rich-textarea 的 role=textbox/contenteditable 編輯器（不選 Quill clipboard），以 execCommand insertText 通知編輯器；等待真正可見、可用的送出按鈕才點擊。送出／停止控制優先使用結構屬性及 mat-icon，並支援英文與繁體中文 aria-label；無可用送出控制時回傳失敗，不以合成 Enter 假報已送出。
+輸入鎖定 rich-textarea 的 role=textbox/contenteditable 編輯器（不選 Quill clipboard），透過 CDP Input.insertText 通知編輯器；等待真正可見、可用的送出按鈕才點擊。送出／停止控制優先使用結構屬性及 mat-icon，並支援英文與繁體中文 aria-label；無可用送出控制時回傳失敗，不以合成 Enter 假報已送出。
 
 模型項目點擊後先輪詢最多 1500ms 等待自然關閉，才進入 finally 清理。closeMenu 對已關閉選單不再點擊，僅等待 backdrop 卸載後返回；仍開啟時先點擊 .cdk-overlay-backdrop，並在 document.body 與 document 派發含 keyCode:27 的 Escape，等待最多 250ms；仍未關閉才點擊模式按鈕，等待最多 1500ms，最後未關閉才回報錯誤。回覆節點共用 responseNodes()：優先 model-response，完全沒有時才回退 [data-response-id], .response-container。正文依序採用非空的 message-content .markdown、message-content，再找第一個不在 model-thoughts 內且文字非空的 .markdown，最後回退整個最後回覆。
 
 展開選單每次點擊最多等待 500ms（不超過總計 10 秒 deadline）；未出現項目就回到外層重新點擊，避免 overlay 退出動畫忽略第一次 click 後等待到總逾時。關閉後不再點擊按鈕，另等最多 200ms 直到 backdrop 卸載，包含清理入口時項目已消失的情況。
+
+### Base UI 與 Lexical
+
+模型選單優先以模型按鈕 id 比對 Base UI portal menu 的 aria-labelledby；保留舊版選單後援。名稱採可見模型名稱，description 保存用途說明，兩者皆接受唯一比對，歧義不切換。upsell test-id、Locked 描述或 lock 圖示皆不可用。關閉先向焦點元素送 Escape。輸入先 focus／全選，再 Input.insertText，最多 20 秒等待完整文字一致及送出按鈕可用，僅點擊一次；不一致不送出。
+
+送出 helper 的頁面 deadline 為 20 秒，低於 CDP 的 30 秒。等待送出回覆若逾時或斷線，回 UncertainResult，原因明示 submitted=unknown、勿重送；只有 helper 明確回 false 才可判定未送出。
+
+### FIX-02：新版回覆與串流
+
+新版 section[data-test-id="model-response"][data-turn-status] 優先於舊版節點；只有 settled 且停止鈕不存在可視為 DOM 完成。正文從 data-model-response-turn-id 讀取，以唯讀遞迴序列化保留段落、清單及含語言的程式碼圍欄，排除按鈕、aria-hidden 與 action bar。
+
+新版僅以送出後 executeGraphqlStream 的 requestId 為網路證據，所有回應須 2xx；ERR_ABORTED 可等待最多 1.5 秒與 DOM settled 對齊，仍未 settled 或其他失敗回不確定。舊版 StreamGenerate 規則保留，batchexecute 不可作新版生成證據。有正文但不 settled 仍逾時且不重送。
+
+列模型等待項目數連續 600ms 穩定，總上限 3 秒；讀目前模型與切換不增加此等待。
+
+### FIX-03：Markdown 格式保真
+
+表格輸出 Markdown 標題列、分隔列與資料列，無 th 時第一列為標題；儲存格跳脫管線符號、換行轉空白。圍欄外連續三個以上換行縮成兩個，圍欄內保持原空行與縮排。行內 code 使用反引號、標題加 #、巢狀清單保留層級縮排；程式碼含反引號序列時使用比內容最長序列更長的圍欄。
+
+### FIX-04：填字前焦點穩定
+
+準備輸入的總期限為 5 秒；焦點不在輸入框或其後代時重新 focus，連續穩定 300ms 才全選，再等待 100ms 並確認焦點仍在輸入框才允許 Input.insertText。焦點被搶回時重新計時，不送出；期限耗盡回焦點無法穩定。送出前明確失敗區分內容不一致（僅附預期／實際長度，不附內容）與送出鈕不可用；送出回覆遺失仍依 FIX-01b 回不確定，不重送。
+
+### FIX-05 審查裁定
+
+既有 conversation_url 在送出前須等歷史節點非空且數量穩定 600ms（總期限 10 秒）；無歷史則未送出即失敗。基準保存最後 turn id，新版完成要求數量增加且非空 id 與基準不同，單獨 id 變動不算新回覆。全新對話不等待。
+送出 true 後 CDP／頁面錯誤回不確定並帶 submitted=true 與最新已知網址；登入與限流保留分類並附標記。完整回覆後僅事後模型複核失敗，本次未明確 --model（含 session 帶入）可回正文並 warning，本次明確 --model 則不確定。事件清空移到填字後、呼叫送出前。
+健康／就緒只從提示元件或無編輯器的整頁錯誤辨識，排除對話、編輯器與側欄文字。連結僅 http(s)，輸出 Markdown；文字與網址相同則只輸出網址。清單若開頭獨立元素恰為自身編號才移除，內容數字不刪；段落空行在清單內壓縮。模型解析後仍有同名項則歧義。送出優先 data-test-id。
+
+### FIX-06：公式輸出
+
+renderReply 遇 math 或 KaTeX 外層中含 annotation[encoding="application/x-tex"] 時，只採該 annotation 的 LaTeX，一次輸出為行內 $...$；math display=block 或 katex-display 使用獨立行 $$...$$。LaTeX 以保護標記暫存，保持原始內容，不參與空行壓縮或表格跳脫。沒有 annotation 時沿用原文字遞迴流程。
+
+### FIX-07 複查裁定
+
+健康檢查與 READY 僅辨識真正 prompt-input／rich-textarea 編輯器或 contenteditable textbox，隱藏 CAPTCHA textarea 不算編輯器。登入連結查全部 ServiceLogin 連結，只排除對話與提問內容，nav／aside 中仍有效；帳號管理的一般 accounts.google.com 連結不代表登入牆。整頁錯誤後援在 body 複本移除受保護內容後比對，不修改頁面。
+AskRequest 的 model_explicit（serde default=false）區分本次 --model 與 session 帶入。事後讀取模型失敗只有 explicit=true 才不確定；實際讀到漂移無論來源均報 ModelDriftDetected。送出前清佇列後記錄 dropped 基準，僅送出後新增遺失才不確定。

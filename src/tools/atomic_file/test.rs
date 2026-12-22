@@ -26,8 +26,14 @@ fn ensures_private_dir_mode_0700() {
     ensure_private_dir(&new_dir).unwrap();
     ensure_private_dir(&loose_dir).unwrap();
 
-    assert_eq!(fs::metadata(&new_dir).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::metadata(&loose_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(&new_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&loose_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -57,7 +63,10 @@ fn writes_atomically_with_0600_and_tightens_existing() {
     write_private_file(&target, b"new-content").unwrap();
 
     assert_eq!(fs::read(&target).unwrap(), b"new-content");
-    assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let entries: Vec<_> = fs::read_dir(&root).unwrap().collect();
     assert_eq!(entries.len(), 1);
     let _ = fs::remove_dir_all(&root);

@@ -18,7 +18,10 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         if !meta.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("expected directory, found non-directory: {}", path.display()),
+                format!(
+                    "expected directory, found non-directory: {}",
+                    path.display()
+                ),
             ));
         }
     } else {
@@ -48,10 +51,7 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     ensure_private_dir(parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 

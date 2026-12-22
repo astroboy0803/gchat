@@ -163,7 +163,11 @@ pub fn evaluate_gate(
                 });
             measured.insert(
                 rel,
-                (f.summary.lines.covered, f.summary.lines.count, f.summary.lines.percent),
+                (
+                    f.summary.lines.covered,
+                    f.summary.lines.count,
+                    f.summary.lines.percent,
+                ),
             );
         }
     }
@@ -175,7 +179,11 @@ pub fn evaluate_gate(
             continue;
         }
         let (covered, raw_total, raw_percent) = measured.get(&src).copied().unwrap_or((0, 0, 0.0));
-        let excl = config.excluded_uncovered_lines.get(&src).copied().unwrap_or(0);
+        let excl = config
+            .excluded_uncovered_lines
+            .get(&src)
+            .copied()
+            .unwrap_or(0);
         let total = raw_total.saturating_sub(excl).max(covered);
         let percent = if excl > 0 && total > 0 {
             (covered as f64) * 100.0 / (total as f64)

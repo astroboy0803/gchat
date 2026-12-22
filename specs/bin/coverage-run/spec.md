@@ -26,3 +26,5 @@
 ## Profile 輸出隔離
 
 建立 work-dir 後解析成絕對路徑。編譯階段預先建立 build-profraw，將其中的絕對 LLVM_PROFILE_FILE 樣式傳給 cargo test --no-run，避免 build script 的 profile 落在 repo。測試執行階段使用另一個 profraw 目錄的絕對樣式；merge 僅納入測試 profraw，排除 build-profraw。
+
+測試執行檔失敗時，錯誤包含執行檔識別與 stdout／stderr 各最後 60 行，供診斷失敗案例；不以重試掩蓋失敗。

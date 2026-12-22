@@ -20,9 +20,14 @@ fn acquires_blocks_and_releases_lock() {
     let lock_path = root.join("gchat.lock");
 
     let guard = FileLock::try_acquire(&lock_path).unwrap();
-    assert_eq!(fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
-    let err = FileLock::try_acquire(&lock_path).err().expect("expected busy");
+    let err = FileLock::try_acquire(&lock_path)
+        .err()
+        .expect("expected busy");
     assert!(matches!(err, LockError::Busy(_)));
     assert!(err.to_string().contains("lock busy"));
 
@@ -35,7 +40,9 @@ fn acquires_blocks_and_releases_lock() {
 
 #[test]
 fn returns_io_error_for_invalid_path() {
-    let err = FileLock::try_acquire(Path::new("")).err().expect("expected io err");
+    let err = FileLock::try_acquire(Path::new(""))
+        .err()
+        .expect("expected io err");
     assert!(matches!(err, LockError::Io(_)));
     assert!(err.to_string().contains("lock io error"));
 }

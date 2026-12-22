@@ -55,7 +55,10 @@ fn upsert_list_sorted_and_remove() {
         )
         .unwrap();
 
-    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let list = store.list().unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].0, "s_new");

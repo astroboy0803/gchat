@@ -124,3 +124,9 @@ Given 合成登入程序、Profile 鎖、資料鎖或損壞 stdin，When 執行 
 
 Given 合成 socket 回覆 ping 後僅接收一次 Ask 並斷線，When ChromeBackend.ask，Then 回 UncertainResult、禁止重送；若 socket 路徑為目錄而無法建立 server，須明確失敗。
 單元／預設：`src/cli/test.rs`／`daemon_disconnect_after_request_is_uncertain_without_retry`；合成 Unix socket，完成後移除。
+
+### FIX-01：Profile 鎖忙碌
+
+src/cli/test.rs／login_and_requests_report_profile_busy：暫存 daemon.lock 持有期間，login 與 models 均映射為結束碼 3。預設單元測試，無 Chrome、無外部連線，測後清除目錄。既有合成 Chrome Daemon 往返測試持續保護 socket 啟動與共用流程。
+
+ask_creates_continues_and_switches_model 擴充斷言：本次 --model 的 model_explicit=true，未指定、沿用 session 模型則為 false。

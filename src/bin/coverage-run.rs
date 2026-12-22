@@ -171,7 +171,24 @@ pub fn execute_coverage_with_runner<R: CmdRunner>(
             &[("LLVM_PROFILE_FILE", prof_pattern.display().to_string())],
         )?;
         if !out.success {
-            return Err(format!("test binary failed: {}", bin.display()));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let tail = |text: &str| {
+                text.lines()
+                    .rev()
+                    .take(60)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return Err(format!(
+                "test binary failed: {}\nstdout (last 60 lines):\n{}\nstderr (last 60 lines):\n{}",
+                bin.display(),
+                tail(&stdout),
+                tail(&stderr)
+            ));
         }
     }
 

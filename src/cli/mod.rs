@@ -363,6 +363,12 @@ impl ChromeBackend {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while client.ping().is_err() {
                 if std::time::Instant::now() >= deadline {
+                    if matches!(
+                        FileLock::try_acquire(&data_dir.join("daemon.lock")),
+                        Err(LockError::Busy(_))
+                    ) {
+                        return Err(GeminiError::Protocol("LOCK_BUSY: profile in use".into()));
+                    }
                     return Err(GeminiError::Protocol("daemon startup timed out".into()));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -399,8 +405,12 @@ impl Backend for ChromeBackend {
         chrome_bin: Option<&Path>,
         port: u16,
     ) -> Result<String, GeminiError> {
-        let _profile_lock = FileLock::try_acquire(&data_dir.join("daemon.lock"))
-            .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+        let _profile_lock = FileLock::try_acquire(&data_dir.join("daemon.lock")).map_err(|e| {
+            GeminiError::Protocol(match e {
+                LockError::Busy(_) => "LOCK_BUSY: profile in use".into(),
+                other => other.to_string(),
+            })
+        })?;
         DirectChromeBackend::default().login(data_dir, chrome_bin, port)
     }
     fn list_models(
@@ -691,8 +701,10 @@ where
                 Err(code) => return code,
             };
 
+            let model_explicit = model.is_some();
             let effective_model = model.or_else(|| existing.as_ref().and_then(|r| r.model.clone()));
             let req = AskRequest {
+                model_explicit,
                 conversation_url: existing.as_ref().map(|r| r.conversation_url.clone()),
                 model: effective_model,
                 prompt: prompt_text,
@@ -820,6 +832,9 @@ fn map_gemini_error<W: Write>(err: GeminiError, stderr: &mut W) -> i32 {
         | GeminiError::ModelSwitchFailed(_) => exit_code::MODEL_UNAVAILABLE,
         GeminiError::Timeout { .. } | GeminiError::UncertainResult { .. } => exit_code::TIMEOUT,
         GeminiError::ModelDriftDetected { .. } => exit_code::MODEL_DRIFT,
+        GeminiError::Protocol(ref message) if message.starts_with("LOCK_BUSY:") => {
+            exit_code::LOCK_BUSY
+        }
         GeminiError::Cdp(_) | GeminiError::Protocol(_) => exit_code::GENERAL_ERROR,
     }
 }

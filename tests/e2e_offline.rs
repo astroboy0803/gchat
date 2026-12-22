@@ -33,7 +33,27 @@ fn ready_script(mut script: Vec<Value>) -> VecDeque<Value> {
     script.into()
 }
 impl CdpTransport for ReplayTransport {
-    fn send_frame(&mut self, _raw: &str) -> Result<(), CdpError> {
+    fn send_frame(&mut self, raw: &str) -> Result<(), CdpError> {
+        let v: Value = serde_json::from_str(raw).unwrap();
+        if v["method"] == "Input.insertText"
+            || v["params"]["expression"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("window.__gchatSend("))
+        {
+            let id = v["id"].as_u64().unwrap();
+            for r in &mut self.0 {
+                if let Some(n) = r["id"].as_u64() {
+                    if n >= id {
+                        r["id"] = json!(n + 1);
+                    }
+                }
+            }
+            self.0.push_front(if v["method"] == "Input.insertText" {
+                empty(id)
+            } else {
+                ok(id, json!(true))
+            });
+        }
         Ok(())
     }
     fn recv_frame(&mut self, _deadline: Instant) -> Result<String, CdpError> {

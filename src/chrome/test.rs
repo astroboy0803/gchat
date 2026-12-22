@@ -58,8 +58,8 @@ fn resolves_chrome_binary_by_priority_without_silent_fallback() {
         PathBuf::from("/usr/bin/google-chrome")
     );
 
-    let err_env = resolve_chrome_binary(None, Some("/missing/env"), TargetOs::Linux, exists)
-        .unwrap_err();
+    let err_env =
+        resolve_chrome_binary(None, Some("/missing/env"), TargetOs::Linux, exists).unwrap_err();
     assert!(matches!(err_env, ChromeError::NotFound(_)));
     assert!(err_env.to_string().contains("GCHAT_CHROME_BIN"));
 
@@ -67,12 +67,9 @@ fn resolves_chrome_binary_by_priority_without_silent_fallback() {
     assert!(ChromeError::MissingTool("xvfb".into())
         .to_string()
         .contains("xvfb"));
-    assert!(ChromeError::Io(std::io::Error::new(
-        std::io::ErrorKind::Other,
-        "io"
-    ))
-    .to_string()
-    .contains("io"));
+    assert!(ChromeError::Io(std::io::Error::other("io"))
+        .to_string()
+        .contains("io"));
 
     let err_none = resolve_chrome_binary(None, None, TargetOs::MacOs, |_| false).unwrap_err();
     assert!(matches!(err_none, ChromeError::NotFound(_)));
@@ -83,15 +80,22 @@ fn headless_args_enforce_pipe_and_forbid_tcp_port() {
     let root = temp_dir("profile");
     let profile = root.join("profile");
     prepare_profile_dir(&profile).unwrap();
-    assert_eq!(fs::metadata(&profile).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     let prefs = fs::read_to_string(profile.join("Default/Preferences")).unwrap();
     assert!(prefs.contains("password_manager_enabled"));
 
     let headless = build_headless_args(&profile, false);
     assert!(headless.contains(&"--remote-debugging-pipe".to_string()));
     assert!(headless.contains(&"--headless=new".to_string()));
-    assert!(headless.iter().all(|a| !a.contains("--remote-debugging-port")));
-    assert!(headless.iter().all(|a| !a.contains("--password-store=basic")));
+    assert!(headless
+        .iter()
+        .all(|a| !a.contains("--remote-debugging-port")));
+    assert!(headless
+        .iter()
+        .all(|a| !a.contains("--password-store=basic")));
 
     let xvfb = build_headless_args(&profile, true);
     assert!(xvfb.contains(&"--remote-debugging-pipe".to_string()));
@@ -137,22 +141,18 @@ fn spawn_pipe_exchanges_fd3_fd4_and_cleans_up_child() {
     proc_guard.shutdown(Duration::from_millis(50));
 
     // Spawn failure path cleans up pipe FDs and returns ChromeError::Io
-    let err_spawn =
-        ChromeProcess::spawn_pipe_command(Path::new("/nonexistent/binary/gchat"), &[]);
+    let err_spawn = ChromeProcess::spawn_pipe_command(Path::new("/nonexistent/binary/gchat"), &[]);
     assert!(matches!(err_spawn, Err(ChromeError::Io(_))));
 
     // Child ignoring SIGTERM triggers forced SIGKILL fallback cleanly
-    let stubborn_args = vec![
-        "-c".to_string(),
-        "trap '' TERM; sleep 5".to_string(),
-    ];
+    let stubborn_args = vec!["-c".to_string(), "trap '' TERM; sleep 5".to_string()];
     let (mut stubborn, _t2) =
         ChromeProcess::spawn_pipe_command(Path::new("/bin/sh"), &stubborn_args).unwrap();
     stubborn.shutdown(Duration::from_millis(40));
 
     // Also verify Drop cleans up child without explicit shutdown
     let (auto_drop, _t3) =
-        ChromeProcess::spawn_pipe_command(Path::new("/bin/sh"), &vec!["-c".into(), "sleep 5".into()])
+        ChromeProcess::spawn_pipe_command(Path::new("/bin/sh"), &["-c".into(), "sleep 5".into()])
             .unwrap();
     drop(auto_drop);
 

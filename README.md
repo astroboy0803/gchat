@@ -103,22 +103,22 @@ gchat --json models
 
 ```bash
 gchat ask --once "用三句話解釋 Rust 的所有權規則"
-gchat --json ask --once --model "全天候貼心協助" "請只回覆 OK"
+gchat --json ask --once --model "氦" "請只回覆 OK"
 ```
 
 ### 持續多輪對話與中途切換模型
 
 ```bash
 # 第 1 輪：開新持續性對話（指定模型，取得 session_id）
-gchat --json ask --model "全天候貼心協助" "請記住暗號 BETA-9，只要回覆：已記住"
+gchat --json ask --model "氦" "請記住暗號 BETA-9，只要回覆：已記住"
 # 回傳範例：
-# {"session_id":"s_1797302777_1","model":"全天候貼心協助","conversation_url":"https://gemini.google.com/app/...","text":"已記住","warnings":[]}
+# {"session_id":"s_1797302777_1","model":"氦","conversation_url":"https://gemini.google.com/app/...","text":"已記住","warnings":[]}
 
 # 第 2 輪：延續同一個 session（沿用上一輪模型）
 gchat ask --session s_1797302777_1 "把剛剛的規則整理成 3 個重點"
 
 # 第 3 輪：同一個 session 中途切換為思考模型，並驗證脈絡延續
-gchat --json ask --session s_1797302777_1 --model "深入分析" "請問我第一輪要你記住的暗號是什麼？請只回覆暗號本身"
+gchat --json ask --session s_1797302777_1 --model "Neon" "請問我第一輪要你記住的暗號是什麼？請只回覆暗號本身"
 
 # 第 4 輪：附帶檔案並將長回覆直接寫檔（省呼叫端 Token）
 gchat --json ask --session s_1797302777_1 --file ./design.md --out /tmp/review.md "請逐點審查這份設計稿"
@@ -147,7 +147,7 @@ gchat --data-dir ~/.local/share/gchat-b login
 
 # 各自提問
 gchat --data-dir ~/.local/share/gchat-a ask --once "用帳號 A 提問"
-gchat --data-dir ~/.local/share/gchat-b ask --model "深入分析" "用帳號 B 開新對話"
+gchat --data-dir ~/.local/share/gchat-b ask --model "Neon" "用帳號 B 開新對話"
 ```
 
 建議在 `~/.zshrc` 或 `~/.bashrc` 建立簡短 alias：
@@ -176,7 +176,7 @@ gchat-b ask --once "幫我摘要這段文字"
 
 1. **預設用 `--json` 取得結構化精簡輸出**，避免多餘雜訊消耗呼叫端上下文：
    ```bash
-   gchat --json ask --once --model "全天候貼心協助" "列出 3 個邊界測試案例"
+   gchat --json ask --once --model "氦" "列出 3 個邊界測試案例"
    ```
 2. **長文回覆搭配 `--out`**，將正文直接落盤，stdout 僅保留簡短 JSON 摘要（`session_id`、`model`、`out_path`）：
    ```bash
@@ -208,3 +208,9 @@ gchat-b ask --once "幫我摘要這段文字"
 | 開發與 SDD 規範 | [standards/README.md](standards/README.md) |
 | 程式與 SDD 索引 | [specs/index.md](specs/index.md) |
 | 第三方依賴查證 | [dependencies/README.md](dependencies/README.md) |
+
+模型清單的 name 為實際模型名稱（如 Neon、氦）；description 為用途，亦可用唯一用途名稱指定 --model。
+
+續問會等待歷史回覆載入再建立基準。已送出後讀取失敗會明示勿重送；未指定模型且正文已完整時，事後模型複核失敗以 warning 回傳正文。
+
+模型來源：本次明確 --model 與 session 自動帶入分開記錄。兩者實測漂移都報錯；只有事後讀取失敗時，session 沿用模型可保留完整回覆並附 warning，本次明確 --model 則回不確定。

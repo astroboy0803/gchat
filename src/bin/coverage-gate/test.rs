@@ -65,7 +65,11 @@ fn evaluates_pass_fail_and_unloaded_zero_percent() {
 
     let cfg_path = root.join("coverage.toml");
     let rep_path = root.join("report.json");
-    fs::write(&cfg_path, "threshold = 90\n[[exclusions]]\npath = \"src/lib.rs\"\nwhole_file = true\n").unwrap();
+    fs::write(
+        &cfg_path,
+        "threshold = 90\n[[exclusions]]\npath = \"src/lib.rs\"\nwhole_file = true\n",
+    )
+    .unwrap();
     fs::write(&rep_path, &report).unwrap();
     assert_eq!(run_gate(&root, &cfg_path, &rep_path).unwrap(), 1);
 

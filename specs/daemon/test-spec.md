@@ -82,3 +82,7 @@
 
 Given 合成業務 handler 與短時間 min_interval、idle_secs，When 經 socket 連續送出 Models 與 Ask，Then handler 收到完整輸入、放行間隔滿足設定，最後無任務時自動移除 socket。
 單元／預設：`src/daemon/test.rs`／`business_requests_are_paced_and_idle_shutdown`；暫存 socket、合成 handler，完成後移除目錄。
+
+FIX-01：模型 JSON 新增選用 description 的轉送由 src/cli/test.rs／synthetic_chrome_daemon_round_trip_and_idle_cleanup 的合成 daemon 往返，以及 src/gemini/test.rs 的模型解析測試保護；預設離線單元測試，不讀私人資料。
+
+FIX-07 穩定性：business_requests_are_paced_and_idle_shutdown 的業務 socket 部分改用 channel／barrier 保證兩請求同時活躍，再明確 shutdown；不再依賴 30ms OS 排程完成第二請求。精確節流由 pacing_gate_releases_one_per_interval 假時鐘驗證，閒置條件由 idle_tracker_triggers_only_when_zero_active_and_elapsed 假時鐘驗證，不以放寬時間窗或重試代替驗證。
