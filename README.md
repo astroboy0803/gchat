@@ -13,7 +13,7 @@
 
 ---
 
-## 1. 安裝（從 GitHub Releases 下載單檔）
+## 1. 安裝（Homebrew 或 GitHub Releases 單檔）
 
 ### 前置需求
 
@@ -25,8 +25,19 @@
 
 ### macOS（Apple Silicon / ARM64）
 
+使用 Homebrew（直接下載 GitHub Release 的執行檔並核對 SHA-256，不需要 Rust）：
+
 ```bash
-VERSION=v0.1.0
+brew tap astroboy0803/tap
+# 請先檢視 Formula/gchat.rb 內容，確認下載來源與 SHA-256
+brew trust --formula astroboy0803/tap/gchat
+brew install astroboy0803/tap/gchat
+```
+
+或手動下載單檔：
+
+```bash
+VERSION=v0.2.0
 curl -fLO "https://github.com/astroboy0803/gchat/releases/download/${VERSION}/gchat-darwin-arm64"
 curl -fLO "https://github.com/astroboy0803/gchat/releases/download/${VERSION}/gchat-darwin-arm64.sha256"
 shasum -a 256 -c gchat-darwin-arm64.sha256
@@ -41,7 +52,7 @@ gchat --version
 ### Linux（ARM64 無頭伺服器）
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.2.0
 curl -fLO "https://github.com/astroboy0803/gchat/releases/download/${VERSION}/gchat-linux-arm64"
 curl -fLO "https://github.com/astroboy0803/gchat/releases/download/${VERSION}/gchat-linux-arm64.sha256"
 sha256sum -c gchat-linux-arm64.sha256

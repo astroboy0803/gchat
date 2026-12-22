@@ -1,6 +1,6 @@
 [package]
 name = "gchat"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Minimal cross-platform Rust CLI driving official Google Chrome via --remote-debugging-pipe for gemini.google.com"
 license = "MIT"
